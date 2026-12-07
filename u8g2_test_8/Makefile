@@ -138,7 +138,8 @@ upload: $(DISNAME) $(HEXNAME) $(ELFNAME)
 
 .PHONY: flash
 flash: $(DISNAME) $(HEXNAME) $(ELFNAME)
-	../../stlink/build/Release/bin/st-flash --format ihex write $(HEXNAME)
+	st-flash --format ihex write $(HEXNAME)
+#	../../stlink/build/Release/bin/st-flash --format ihex write $(HEXNAME)
 
 .PHONY: clean
 clean:

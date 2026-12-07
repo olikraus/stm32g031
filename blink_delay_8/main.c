@@ -65,6 +65,7 @@ int main()
   __NOP();
 
   GPIOA->AFR[0] &= ~(0xf << (3*4));       /* clear alternative function */
+  GPIOA->AFR[0] &= ~(0xf << (4*4));       /* clear alternative function */
   //GPIOA->AFR[0] = 0;       /* clear alternative function */
   
   GPIOA->MODER &= ~GPIO_MODER_MODE3;	/* clear mode for PA3 */
@@ -73,6 +74,13 @@ int main()
   GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED3;	/* low speed for PA3 */
   GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD3;	/* no pullup/pulldown for PA3 */
   GPIOA->BSRR = GPIO_BSRR_BR3;		/* atomic clr PA3 */
+
+  GPIOA->MODER &= ~GPIO_MODER_MODE4;	/* clear mode for PA4 */
+  GPIOA->MODER |= GPIO_MODER_MODE4_0;	/* Output mode for PA4 */
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT4;	/* no Push/Pull for PA4 */
+  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED4;	/* low speed for PA4 */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD4;	/* no pullup/pulldown for PA4 */
+  GPIOA->BSRR = GPIO_BSRR_BR4;		/* atomic clr PA4 */
   
 
   SysTick->LOAD = 16000*500 - 1;        /* 2 Hz calls (systick must be active for the delay procedures ) */
@@ -82,8 +90,8 @@ int main()
   for(;;)       // blink with 1 Hz
   {
     delay_micro_seconds(1000000/2);
-    GPIOA->BSRR = GPIO_BSRR_BS3;		/* atomic set PA3 */
+    GPIOA->BSRR = GPIO_BSRR_BS3 | GPIO_BSRR_BS4;		/* atomic set PA3 and PA4 */
     delay_micro_seconds(1000000/2);
-    GPIOA->BSRR = GPIO_BSRR_BR3;		/* atomic clr PA3 */
+    GPIOA->BSRR = GPIO_BSRR_BR3 | GPIO_BSRR_BR4;		/* atomic clr PA3 and PA4 */
   }
 }
