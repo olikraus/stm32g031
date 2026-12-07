@@ -118,15 +118,16 @@ void tim17_init(uint16_t hz)
   GPIOB->AFR[1] |= 0 << 4;   // AF0: IR Interface
 
   /*=== PA13 ===*/
+  /* ACHTUNG: PA13 gehört zum SWD und sollte nicht verändert werden */
   
-  GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode */
-  GPIOA->MODER |= GPIO_MODER_MODE13_1;	/* Alternate Function mode */
-  GPIOA->OTYPER &= ~GPIO_OTYPER_OT13;	/* no Push/Pull */
-  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED13;	/* low speed */
-  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD13;	/* no pullup/pulldown */
-  GPIOA->BSRR = GPIO_BSRR_BR13;		/* atomic clr */
-  GPIOA->AFR[1] &= ~(15 << 20);
-  GPIOA->AFR[1] |= 1 << 20;   // AF1: IR Interface
+  // GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode */
+  // GPIOA->MODER |= GPIO_MODER_MODE13_1;	/* Alternate Function mode */
+  // GPIOA->OTYPER &= ~GPIO_OTYPER_OT13;	/* no Push/Pull */
+  // GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED13;	/* low speed */
+  // GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD13;	/* no pullup/pulldown */
+  // GPIOA->BSRR = GPIO_BSRR_BR13;		/* atomic clr */
+  // GPIOA->AFR[1] &= ~(15 << 20);
+  // GPIOA->AFR[1] |= 1 << 20;   // AF1: IR Interface
 
   /*=== TIM17 ===*/
 
@@ -171,7 +172,7 @@ void tim17_set_duty(uint16_t duty, uint16_t is_backward)
   TIM17->CCR1 = duty;
   if ( is_backward )
   {
-    GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode */
+    GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode, WARNING: This is a SWD Pin */
     GPIOA->MODER |= GPIO_MODER_MODE13_1;	/* Alternate Function mode */
     
     GPIOB->MODER &= ~GPIO_MODER_MODE9;	/* clear mode */
@@ -179,7 +180,7 @@ void tim17_set_duty(uint16_t duty, uint16_t is_backward)
   }
   else
   {
-    GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode */
+    GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode, WARNING: This is a SWD Pin */
     GPIOA->MODER |= GPIO_MODER_MODE13_0;	/* output mode */
     
     GPIOB->MODER &= ~GPIO_MODER_MODE9;	/* clear mode */
@@ -209,6 +210,27 @@ void __attribute__ ((interrupt, used)) SysTick_Handler(void)
 uint16_t adc_raw_sample_array[ADC_RAW_SAMPLE_CNT+100] __attribute__ ((aligned (4)));
 
 
+const char *U32ToHex(uint32_t value)
+{
+    static char hex[] = "0123456789ABCDEF";
+    static char buffer[10];
+
+    for (uint8_t i = 0; i < 8; i++)
+    {
+        buffer[i] = hex[(value >> (28 - 4 * i)) & 0x0F];
+    }
+
+    buffer[8] = 0;
+    return buffer;
+}
+
+uint32_t acr = 0;
+uint32_t test1 = 0;
+uint32_t test2 = 0;
+uint32_t before = 0;
+uint32_t after = 0;
+uint32_t debug_enabled = 0;
+
 void drawDisplay(void)
 {
   uint16_t refint = adc_get_value(13);  // bandgap reference 1212mV
@@ -221,13 +243,26 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 70,12, u8x8_u8toa(SystemCoreClock/1000000, 2));
   u8g2_DrawStr(&u8g2, 85,12, "MHz");
 
-  u8g2_DrawStr(&u8g2, 0,24, "TIM17:");
-  u8g2_DrawStr(&u8g2, 75,24, u8x8_u16toa(TIM17->CNT, 5));
+  /*
+  u8g2_DrawStr(&u8g2, 0,24, "APBENR1:");
+  u8g2_DrawStr(&u8g2, 50,24, U32ToHex(RCC->APBENR1));
 
+  u8g2_DrawStr(&u8g2, 0,36, "ACR:");
+  u8g2_DrawStr(&u8g2, 50,36, U32ToHex(acr));
+  */
+
+  u8g2_DrawStr(&u8g2, 0,24, U32ToHex(before));
+  u8g2_DrawStr(&u8g2, 64,24, U32ToHex(after));
+
+  u8g2_DrawStr(&u8g2, 0,36, U32ToHex(debug_enabled));
+  u8g2_DrawStr(&u8g2, 64,36, U32ToHex(GPIOA->MODER));
+
+  // u8g2_DrawStr(&u8g2, 0,48, U32ToHex(GPIOA->AFR[1]));
+  // u8g2_DrawStr(&u8g2, 64,48, U32ToHex(GPIOA->PUPDR));
   
-  u8g2_DrawStr(&u8g2, 0,36, "PA0:");
-  u8g2_DrawStr(&u8g2, 40,36, u8x8_u16toa(adc_raw_sample_array[0], 4));
-  u8g2_DrawStr(&u8g2, 70,36, u8x8_u16toa(adc_raw_sample_array[1], 4));
+  //u8g2_DrawStr(&u8g2, 0,36, "PA0:");
+  //u8g2_DrawStr(&u8g2, 40,36, u8x8_u16toa(adc_raw_sample_array[0], 4));
+  //u8g2_DrawStr(&u8g2, 70,36, u8x8_u16toa(adc_raw_sample_array[1], 4));
 
   u8g2_DrawStr(&u8g2, 0,48, "PA0:");
   u8g2_DrawStr(&u8g2, 75,48, u8x8_u16toa(adc_get_value(0), 5));
@@ -253,13 +288,91 @@ void initDisplay(void)
   u8g2_SetPowerSave(&u8g2, 0);
 }
 
+
+void restore_swd_pa13_pa14(void)
+{
+    /* 1. Enable GPIOA peripheral clock in I/O port enable register */
+    // RCC->IOPENR |= RCC_IOPENR_GPIOAEN;
+
+    /* 2. Select AF0 (0000) for PA13 (bits 23:20) and PA14 (bits 27:24) in AFR[1] */
+    // GPIOA->AFR[1] &= ~((0xFUL << 20) | (0xFUL << 24));
+
+    /* 3. Set push-pull output driver (0) on PA13 (bit 13) and PA14 (bit 14) */
+    // GPIOA->OTYPER &= ~((1UL << 13) | (1UL << 14));
+
+    /* 4. Set high output speed (11) on PA13 (bits 27:26) and PA14 (bits 29:28) */
+    // GPIOA->OSPEEDR |= (0x3UL << 26) | (0x3UL << 28);
+
+    /* 5. Restore default pulls: pull-up (01) on PA13/SWDIO, pull-down (10) on PA14/SWCLK */
+    // GPIOA->PUPDR &= ~((0x3UL << 26) | (0x3UL << 28));
+    // GPIOA->PUPDR |=  (0x1UL << 26) | (0x2UL << 28);
+
+    /* 6. Set Alternate Function mode (10) on PA13 (bits 27:26) and PA14 (bits 29:28) */
+    // GPIOA->MODER &= ~((0x3UL << 26) | (0x3UL << 28));
+    // GPIOA->MODER |=  (0x2UL << 26) | (0x2UL << 28);
+  
+  
+    // GPIOA Clock aktivieren
+    RCC->IOPENR |= RCC_IOPENR_GPIOAEN;
+
+    // PA13 und PA14 auf Alternate Function setzen
+    GPIOA->MODER &= ~((3U << 26) | (3U << 28));
+    GPIOA->MODER |=  ((2U << 26) | (2U << 28));
+
+    // Alternate Function 0 auswählen
+    GPIOA->AFR[1] &= ~((0xFU << 20) | (0xFU << 24));
+
+    // PA13 Pull-up, PA14 Pull-down
+    GPIOA->PUPDR &= ~((3U << 26) | (3U << 28));
+    GPIOA->PUPDR |=  ((1U << 26) | (2U << 28));  
+  
+}
+
+void SWD_Enable(void)
+{
+    RCC->IOPENR |= RCC_IOPENR_GPIOAEN;
+
+    // PA13 und PA14: Alternate Function
+    GPIOA->MODER &= ~((3UL << 26) | (3UL << 28));
+    GPIOA->MODER |=  ((2UL << 26) | (2UL << 28));
+
+    // Beide Pins: AF0
+    GPIOA->AFR[1] &= ~((15UL << 20) | (15UL << 24));
+
+    // PA13 Pull-up, PA14 Pull-down
+    GPIOA->PUPDR &= ~((3UL << 26) | (3UL << 28));
+    GPIOA->PUPDR |=  ((1UL << 26) | (2UL << 28));
+}
+
 int main()
 {
+  
+  //RCC->APBENR1 |= RCC_APBENR1_DBGEN;
   RCC->IOPENR |= RCC_IOPENR_GPIOAEN;		/* Enable clock for GPIO Port A */
   __NOP();
   __NOP();
 
+        // Debug-Zugriff explizit freigeben
+  // FLASH->ACR |= FLASH_ACR_DBG_SWEN;
+  // acr = FLASH->ACR;
+  //FLASH->ACR = FLASH->ACR | (1UL << 18);
+  //test1 = FLASH->ACR;
+  //FLASH->ACR = 0x00040600 | (1UL << 18);
+  //test2 = FLASH->ACR;
+  
+  //test1 = FLASH->OPTR;
+  //test2 = FLASH->SECR;
+  
+  before = FLASH->ACR;
+
+FLASH->ACR |= 0x00040000UL;
+
+after = FLASH->ACR;
+
+debug_enabled = (after & 0x00040000UL) ? 1 : 0;
+  
   set_64mhz_sysclk(); 
+  //restore_swd_pa13_pa14();
   
   GPIOA->AFR[0] &= ~(0xf << (3*4));       /* clear alternative function */
   //GPIOA->AFR[0] = 0;       /* clear alternative function */
@@ -277,10 +390,15 @@ int main()
   
   adc_init();
   initDisplay();
-  tim17_init(10);
-  
+  //tim17_init(10);
+
+  //restore_swd_pa13_pa14();
+  //FLASH->ACR |= FLASH_ACR_DBG_SWEN;
+
+SWD_Enable();
+
   for(;;)
-  {
+  {     
     adc_get_multiple_values(adc_raw_sample_array, ADC_RAW_SAMPLE_CNT, 0);
 
     drawDisplay();
@@ -292,7 +410,7 @@ int main()
     else
       adc = (1<<11) - 1 - adc;
       
-    tim17_set_duty(adc, inv);
+    //tim17_set_duty(adc, inv);
   }
 }
 

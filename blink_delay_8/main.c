@@ -64,10 +64,26 @@ int main()
   __NOP();
   __NOP();
 
+  GPIOA->AFR[0] &= ~(0xf << (1*4));       /* clear alternative function */
+  GPIOA->AFR[0] &= ~(0xf << (2*4));       /* clear alternative function */
   GPIOA->AFR[0] &= ~(0xf << (3*4));       /* clear alternative function */
   GPIOA->AFR[0] &= ~(0xf << (4*4));       /* clear alternative function */
   //GPIOA->AFR[0] = 0;       /* clear alternative function */
   
+  GPIOA->MODER &= ~GPIO_MODER_MODE1;	/* clear mode for PA1 */
+  GPIOA->MODER |= GPIO_MODER_MODE1_0;	/* Output mode for PA1 */
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT1;	/* no Push/Pull for PA1 */
+  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED1;	/* low speed for PA1 */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD1;	/* no pullup/pulldown for PA1 */
+  GPIOA->BSRR = GPIO_BSRR_BR1;		/* atomic clr PA1 */
+
+  GPIOA->MODER &= ~GPIO_MODER_MODE2;	/* clear mode for PA2 */
+  GPIOA->MODER |= GPIO_MODER_MODE2_0;	/* Output mode for PA2 */
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT2;	/* no Push/Pull for PA2 */
+  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED2;	/* low speed for PA2 */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD2;	/* no pullup/pulldown for PA2 */
+  GPIOA->BSRR = GPIO_BSRR_BR2;		/* atomic clr PA2 */
+
   GPIOA->MODER &= ~GPIO_MODER_MODE3;	/* clear mode for PA3 */
   GPIOA->MODER |= GPIO_MODER_MODE3_0;	/* Output mode for PA3 */
   GPIOA->OTYPER &= ~GPIO_OTYPER_OT3;	/* no Push/Pull for PA3 */
@@ -90,8 +106,8 @@ int main()
   for(;;)       // blink with 1 Hz
   {
     delay_micro_seconds(1000000/2);
-    GPIOA->BSRR = GPIO_BSRR_BS3 | GPIO_BSRR_BS4;		/* atomic set PA3 and PA4 */
+    GPIOA->BSRR = GPIO_BSRR_BS1 | GPIO_BSRR_BS2 | GPIO_BSRR_BS3 | GPIO_BSRR_BS4;		/* atomic set PA1, PA2, PA3 and PA4 */
     delay_micro_seconds(1000000/2);
-    GPIOA->BSRR = GPIO_BSRR_BR3 | GPIO_BSRR_BR4;		/* atomic clr PA3 and PA4 */
+    GPIOA->BSRR = GPIO_BSRR_BR1 | GPIO_BSRR_BR2 | GPIO_BSRR_BR3 | GPIO_BSRR_BR4;		/* atomic clr PA1, PA2, PA3 and PA4 */
   }
 }
