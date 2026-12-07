@@ -35,7 +35,7 @@ GCCBINPATH:=/usr/bin/
 # Project Information
 
 # The name for the project
-TARGETNAME:=u8g2_test
+TARGETNAME:=u8g2_test2
 
 # The source files of the project
 CSRC:=$(wildcard *.c) 
