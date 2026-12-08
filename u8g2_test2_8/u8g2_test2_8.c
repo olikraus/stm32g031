@@ -175,6 +175,7 @@ void tim3_set_duty(uint16_t duty, uint16_t is_backward)
 
 u8g2_t u8g2;
 volatile unsigned long SysTickCount = 0;
+volatile uint16_t tim3_duty = 0;
 
 
 void __attribute__ ((interrupt, used)) SysTick_Handler(void)
@@ -228,9 +229,8 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 50,36, U32ToHex(acr));
   */
   
-  //u8g2_DrawStr(&u8g2, 0,36, "PA0:");
-  //u8g2_DrawStr(&u8g2, 40,36, u8x8_u16toa(adc_raw_sample_array[0], 4));
-  //u8g2_DrawStr(&u8g2, 70,36, u8x8_u16toa(adc_raw_sample_array[1], 4));
+  u8g2_DrawStr(&u8g2, 0,36, "Duty:");
+  u8g2_DrawStr(&u8g2, 75,36, u8x8_u16toa(tim3_duty, 5));
 
   u8g2_DrawStr(&u8g2, 0,48, "PA0:");
   u8g2_DrawStr(&u8g2, 75,48, u8x8_u16toa(adc_get_value(0), 5));
@@ -277,6 +277,54 @@ void SWD_Enable(void)
   GPIOA->PUPDR |=  ((1UL << 26) | (2UL << 28));
 }
 
+#define ADC_BIT_CNT 12
+#define ADC_MAX ((1<<ADC_BIT_CNT)-1)
+#define VAR_POT_ZERO_RANGE 10
+
+void set_duty_by_var_pot(void)
+{
+    uint16_t adc = adc_get_value(0);  // 12 Bit
+    uint32_t adc_zero_range = (ADC_MAX * VAR_POT_ZERO_RANGE) / 100;
+    uint32_t low_bound = (ADC_MAX / 2) - (adc_zero_range / 2);
+    uint32_t high_bound = (ADC_MAX / 2) + (adc_zero_range / 2);
+    
+    tim3_duty = 0;
+    uint16_t inv = 0;
+
+    if ( adc <= low_bound )
+    {
+      inv = 1;
+      if ( low_bound > 0 )
+      {
+        tim3_duty = ((uint32_t)(low_bound - adc) * TIM3_ARR) / low_bound;
+      }
+      else
+      {
+        tim3_duty = TIM3_ARR;
+      }
+    }
+    else if ( adc < high_bound )
+    {
+      inv = 0;
+      tim3_duty = 0;
+    }
+    else
+    {
+      inv = 0;
+      uint32_t span = ADC_MAX - high_bound;
+      if ( span > 0 )
+      {
+        tim3_duty = ((uint32_t)(adc - high_bound) * TIM3_ARR) / span;
+      }
+      else
+      {
+        tim3_duty = TIM3_ARR;
+      }
+    }
+      
+    tim3_set_duty(tim3_duty, inv);
+}
+
 int main()
 {
   
@@ -309,14 +357,7 @@ int main()
 
     drawDisplay();
     
-    uint16_t adc = adc_get_value(0);  // 12 Bit
-    uint16_t inv = adc >= (1<<11)?1:0;
-    if ( inv )
-      adc = adc - (1<<11);
-    else
-      adc = (1<<11) - 1 - adc;
-      
-    tim3_set_duty(adc, inv);
+    set_duty_by_var_pot();
   }
 }
 
