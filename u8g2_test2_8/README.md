@@ -9,9 +9,16 @@
 - **Varpot:**
   - PA0 (ADC IN0)
 
-- **LEDs / H-Bridge inputs:**
-  - PA13
-  - PB9
+- **DRV8876 Motor Driver:**
+  - VM: 12V Motor Power Supply
+  - GND: Common Ground
+  - VREF: Can be open (connected to nSLEEP via 10k resistor)
+  - POE (PMODE): PA5 (Low = PH/EN mode)
+  - SEP (nSLEEP): PA4 (High = Wake driver)
+  - PH (Direction): PA6
+  - EN (PWM): PA7 (TIM3_CH2)
+  - FUT (nFAULT): PA8 (Input with internal pull-up)
+  - CS (IPROPI): Not used / Open
 
 ## Board Picture
 

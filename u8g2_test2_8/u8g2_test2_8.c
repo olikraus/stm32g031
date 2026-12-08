@@ -42,20 +42,27 @@
   If -DUSER_VECT_TAB_ADDRESS is defined, then the SCB->VTOR is set in
   SystemInit(void) which is called by the reset handler (.s file).
 
-  This code was tested with my STM32G031 TSOP20 board
-  
-  OLED
-    SCL @PA2
-    SDA @PA1
+  Hardware / Pin Connections:
 
-  Varpot:
-    PA0 (ADC IN0)
-  
-  LEDs (future H-Bridge inputs) at 
-    A13
-    B9
-  
-  The code will show the value (12 bit) of the varpot on the OLED screen.
+  OLED Display (I2C):
+    SCL: PA2 (ADC1_IN2 / I2C1_SCL)
+    SDA: PA1 (ADC1_IN1 / I2C1_SDA)
+
+  Varpot (Speed / Direction):
+    PA0 (ADC1_IN0)
+
+  DRV8876 Motor Controller:
+    VM:    12V Motor Power Supply
+    GND:   Common Ground
+    VREF:  Can be open (connected to nSLEEP via 10k resistor)
+    POE:   PA5 (PMODE, Low = PH/EN mode)
+    SEP:   PA4 (nSLEEP, High = Wake driver)
+    PH:    PA6 (Direction / Phase GPIO output)
+    EN:    PA7 (TIM3_CH2, PWM Speed Control)
+    FUT:   PA8 (nFAULT, input with internal pull-up)
+    CS:    Not used / Open
+
+  The code will read the varpot (12 bit) and control motor speed/direction via DRV8876.
 
 */
 
@@ -70,121 +77,96 @@ uint8_t u8x8_gpio_and_delay_stm32g0(u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, 
 /*===========================================*/
 
 /*
-  TIM17: PWM generation
-  Output: PB9 and PA13 via IR_OUT
-  TIM16 must be permanently 1 for IR_OUT
-    IR_OUT = POLARITY ( TIM16_CH1 NAND TIM17_CH1 )
-      --> IR polarity 1, damit das not vom NAND compensiert wird
-      TIM16_CH1 must be permanently high
-        --> TIM16 MOE (master output enable) not active
-        --> TIM16 OSSI but enable
-        --> TIM16 CCxE enabled
-        --> TIM16 OCxP set to 1 (so that OCx becomes 1)
+  TIM3: PWM generation for DRV8876 (PH/EN mode)
+  - EN:  PA7 (TIM3_CH2, PWM speed control)
+  - PH:  PA6 (Direction / Phase GPIO output)
+  - SEP: PA4 (nSLEEP GPIO output, High to wake driver)
+  - POE: PA5 (PMODE GPIO output, Low to select PH/EN mode)
+  - FUT: PA8 (nFAULT GPIO input with pull-up)
 */
 
-#define TIM17_BIT_CNT 11
-#define TIM17_ARR ((1<<(TIM17_BIT_CNT))-1)
+#define TIM3_BIT_CNT 11
+#define TIM3_ARR ((1<<(TIM3_BIT_CNT))-1)
 
-void tim17_init(uint16_t hz)
+void tim3_init(uint16_t hz)
 {
-  uint16_t prescaler = (SystemCoreClock >> TIM17_BIT_CNT)/(uint32_t)hz;
-  
+  uint16_t prescaler = (SystemCoreClock >> TIM3_BIT_CNT)/(uint32_t)hz;
+  if ( prescaler == 0 )
+    prescaler = 1;
+
   RCC->IOPENR |= RCC_IOPENR_GPIOAEN;		/* Enable clock for GPIO Port A */
-  RCC->IOPENR |= RCC_IOPENR_GPIOBEN;		/* Enable clock for GPIO Port A */
-  RCC->APBENR2 |= RCC_APBENR2_TIM16EN;		/* Enable TIM16 */
-  RCC->APBENR2 |= RCC_APBENR2_TIM17EN;		/* Enable TIM17 */
-  RCC->APBENR2 |= RCC_APBENR2_SYSCFGEN;		/* Enable SysCfg  */
+  RCC->APBENR1 |= RCC_APBENR1_TIM3EN;		/* Enable clock for TIM3 */
   __NOP();
   __NOP();
 
-  /*=== IR Interface ===*/
-  
-  /* TIM17_CH1 is routed via IR interface */
-  /* IR_OUT = POLARITY ( TIM16_CH1 NAND TIM17_CH1 ) --> Polarity is "NOT" to compansate the NAND */
-  SYSCFG->CFGR1 |= SYSCFG_CFGR1_IR_POL;
-  
-  /* IR mode 0: Use TIM16_CH1 */
-  SYSCFG->CFGR1 &= ~SYSCFG_CFGR1_IR_MOD;   
-  
-  /*=== PB9 ===*/
-  
-  GPIOB->MODER &= ~GPIO_MODER_MODE9;	/* clear mode */
-  GPIOB->MODER |= GPIO_MODER_MODE9_1;	/* Alternate Function mode */
-  GPIOB->OTYPER &= ~GPIO_OTYPER_OT9;	/* no Push/Pull */
-  GPIOB->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED9;	/* low speed */
-  GPIOB->PUPDR &= ~GPIO_PUPDR_PUPD9;	/* no pullup/pulldown */
-  GPIOB->BSRR = GPIO_BSRR_BR9;		/* atomic clr */
-  GPIOB->AFR[1] &= ~(15 << 4);
-  GPIOB->AFR[1] |= 0 << 4;   // AF0: IR Interface
+  /*=== PA4: SEP (nSLEEP) -> Output, High to wake DRV8876 ===*/
+  GPIOA->MODER &= ~GPIO_MODER_MODE4;
+  GPIOA->MODER |= GPIO_MODER_MODE4_0;		/* Output mode */
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT4;		/* Push-Pull */
+  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED4;	/* Low speed */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD4;		/* No pullup/pulldown */
+  GPIOA->BSRR = GPIO_BSRR_BS4;			/* Wake DRV8876 */
 
-  /*=== PA13 ===*/
-  /* ACHTUNG: PA13 gehört zum SWD und sollte nicht verändert werden */
-  
-  // GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode */
-  // GPIOA->MODER |= GPIO_MODER_MODE13_1;	/* Alternate Function mode */
-  // GPIOA->OTYPER &= ~GPIO_OTYPER_OT13;	/* no Push/Pull */
-  // GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED13;	/* low speed */
-  // GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD13;	/* no pullup/pulldown */
-  // GPIOA->BSRR = GPIO_BSRR_BR13;		/* atomic clr */
-  // GPIOA->AFR[1] &= ~(15 << 20);
-  // GPIOA->AFR[1] |= 1 << 20;   // AF1: IR Interface
+  /*=== PA5: POE (PMODE) -> Output, Low to select PH/EN mode ===*/
+  GPIOA->MODER &= ~GPIO_MODER_MODE5;
+  GPIOA->MODER |= GPIO_MODER_MODE5_0;		/* Output mode */
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT5;		/* Push-Pull */
+  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED5;	/* Low speed */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD5;		/* No pullup/pulldown */
+  GPIOA->BSRR = GPIO_BSRR_BR5;			/* PMODE = 0 (PH/EN mode) */
 
-  /*=== TIM17 ===*/
+  /*=== PA6: PH (Direction / Phase) -> Output ===*/
+  GPIOA->MODER &= ~GPIO_MODER_MODE6;
+  GPIOA->MODER |= GPIO_MODER_MODE6_0;		/* Output mode */
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT6;		/* Push-Pull */
+  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED6;	/* Low speed */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD6;		/* No pullup/pulldown */
+  GPIOA->BSRR = GPIO_BSRR_BR6;			/* Initial direction: 0 */
 
-  /* configuration for PWM */
-  TIM17->CR1 = 0;               // all default values
-  TIM17->CR2 = 0;               // all default values
-  TIM17->CCER = TIM_CCER_CC1E;              // default values, output mode, output enable
-  TIM17->BDTR = TIM_BDTR_MOE;                   // main output enable (REQUIRED!)
-  TIM17->CCMR1 = (6<<TIM_CCMR1_OC1M_Pos)        // PWM Mode 1 (output high if cnt<cmp)
-                            | TIM_CCMR1_OC1PE   // preload for counter
-                            ;
-        
-  /* prescaler */
-  TIM17->PSC = prescaler-1;
-  /* auto reload register */
-  TIM17->ARR = TIM17_ARR;
-  /* Compare Register */
-  TIM17->CCR1 = TIM17_ARR/2;
-  
-  /* CR1 configuration */
-  TIM17->CR1 = TIM_CR1_ARPE  // buffered output for ARR register
-                        | TIM_CR1_CEN   // enable counter
-                        ;
+  /*=== PA7: EN (PWM via TIM3_CH2) -> Alternate function AF1 ===*/
+  GPIOA->MODER &= ~GPIO_MODER_MODE7;
+  GPIOA->MODER |= GPIO_MODER_MODE7_1;		/* Alternate Function mode */
+  GPIOA->AFR[0] &= ~(0xf << (7*4));
+  GPIOA->AFR[0] |= (1 << (7*4));		/* AF1: TIM3_CH2 */
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT7;		/* Push-Pull */
+  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED7;	/* Low speed */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD7;		/* No pullup/pulldown */
 
-  /*=== TIM16 ===*/
-  
-  /* Force TIM16 output to high so that TIM17 output is passed through IR Interface */
-  
-  TIM16->CR1 = 0;               // all default values
-  TIM16->CR2 = 0;               // all default values
-  TIM16->CCER = TIM_CCER_CC1E;              // default values, output mode, output enable
-  TIM16->BDTR = TIM_BDTR_MOE;                   // main output enable (REQUIRED!)
-  TIM16->CCMR1 = 5<<TIM_CCMR1_OC1M_Pos;        // force high
+  /*=== PA8: FUT (nFAULT) -> Input with pull-up ===*/
+  GPIOA->MODER &= ~GPIO_MODER_MODE8;		/* Input mode (00) */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD8;
+  GPIOA->PUPDR |= GPIO_PUPDR_PUPD8_0;		/* Pull-up (01) */
+
+  /*=== TIM3 PWM on Channel 2 ===*/
+  TIM3->CR1 = 0;
+  TIM3->CR2 = 0;
+  TIM3->CCER = TIM_CCER_CC2E;			/* Enable Channel 2 output */
+  TIM3->CCMR1 = (6 << TIM_CCMR1_OC2M_Pos)	/* PWM Mode 1 (output high if cnt < cmp) */
+              | TIM_CCMR1_OC2PE;		/* Preload enable for CCR2 */
+  TIM3->PSC = prescaler - 1;
+  TIM3->ARR = TIM3_ARR;
+  TIM3->CCR2 = 0;				/* Initial duty: 0 */
+  TIM3->CR1 = TIM_CR1_ARPE			/* Auto-reload preload enable */
+            | TIM_CR1_CEN;			/* Counter enable */
 }
 
 /*
   duty:
-    0 .. (1<<TIM17_BIT_CNT)-1
+    0 .. (1<<TIM3_BIT_CNT)-1
 */
-void tim17_set_duty(uint16_t duty, uint16_t is_backward)
+void tim3_set_duty(uint16_t duty, uint16_t is_backward)
 {
-  TIM17->CCR1 = duty;
+  if ( duty > TIM3_ARR )
+    duty = TIM3_ARR;
+  TIM3->CCR2 = duty;
+
   if ( is_backward )
   {
-    GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode, WARNING: This is a SWD Pin */
-    GPIOA->MODER |= GPIO_MODER_MODE13_1;	/* Alternate Function mode */
-    
-    GPIOB->MODER &= ~GPIO_MODER_MODE9;	/* clear mode */
-    GPIOB->MODER |= GPIO_MODER_MODE9_0;	/* output mode */    
+    GPIOA->BSRR = GPIO_BSRR_BS6;		/* PH = 1 */
   }
   else
   {
-    GPIOA->MODER &= ~GPIO_MODER_MODE13;	/* clear mode, WARNING: This is a SWD Pin */
-    GPIOA->MODER |= GPIO_MODER_MODE13_0;	/* output mode */
-    
-    GPIOB->MODER &= ~GPIO_MODER_MODE9;	/* clear mode */
-    GPIOB->MODER |= GPIO_MODER_MODE9_1;	/* Alternate Function mode */
+    GPIOA->BSRR = GPIO_BSRR_BR6;		/* PH = 0 */
   }
 }
 
@@ -198,11 +180,6 @@ volatile unsigned long SysTickCount = 0;
 void __attribute__ ((interrupt, used)) SysTick_Handler(void)
 {
   SysTickCount++;  
-  
-  if ( SysTickCount & 1 )
-    GPIOA->BSRR = GPIO_BSRR_BS3;		/* atomic set PA3 */
-  else
-    GPIOA->BSRR = GPIO_BSRR_BR3;		/* atomic clr PA3 */
 }
 
 #define ADC_RAW_SAMPLE_CNT 2
@@ -311,15 +288,9 @@ int main()
   set_64mhz_sysclk(); 
   //restore_swd_pa13_pa14();
   
-  GPIOA->AFR[0] &= ~(0xf << (3*4));       /* clear alternative function */
-  //GPIOA->AFR[0] = 0;       /* clear alternative function */
-  
-  GPIOA->MODER &= ~GPIO_MODER_MODE3;	/* clear mode for PA3 */
-  GPIOA->MODER |= GPIO_MODER_MODE3_0;	/* Output mode for PA3 */
-  GPIOA->OTYPER &= ~GPIO_OTYPER_OT3;	/* no Push/Pull for PA3 */
-  GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED3;	/* low speed for PA3 */
-  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD3;	/* no pullup/pulldown for PA3 */
-  GPIOA->BSRR = GPIO_BSRR_BR3;		/* atomic clr PA3 */
+  /*=== PA3: Analog Input (ADC1_IN3) ===*/
+  GPIOA->MODER |= GPIO_MODER_MODE3;		/* Analog mode for PA3 (ADC1_IN3) */
+  GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD3;		/* No pullup/pulldown */
   
   SysTick->LOAD = 16000*500 - 1;        // Blink with 4 Hz 
   SysTick->VAL = 0;
@@ -327,7 +298,7 @@ int main()
   
   adc_init();
   initDisplay();
-  //tim17_init(10);
+  tim3_init(150);
 
 
   SWD_Enable();
@@ -345,7 +316,7 @@ int main()
     else
       adc = (1<<11) - 1 - adc;
       
-    //tim17_set_duty(adc, inv);
+    tim3_set_duty(adc, inv);
   }
 }
 
