@@ -139,7 +139,7 @@ void tim3_init(uint16_t hz)
 
   /*=== TIM3 PWM on Channel 2 ===*/
   TIM3->CR1 = 0;
-  TIM3->CR2 = 0;
+  TIM3->CR2 = TIM_CR2_MMS_1;			/* Master mode: TRGO on Update Event (UEV) for ADC */
   TIM3->CCER = TIM_CCER_CC2E;			/* Enable Channel 2 output */
   TIM3->CCMR1 = (6 << TIM_CCMR1_OC2M_Pos)	/* PWM Mode 1 (output high if cnt < cmp) */
               | TIM_CCMR1_OC2PE;		/* Preload enable for CCR2 */
@@ -183,9 +183,181 @@ void __attribute__ ((interrupt, used)) SysTick_Handler(void)
   SysTickCount++;  
 }
 
-#define ADC_RAW_SAMPLE_CNT 2
+#define ADC_SAMPLE_CNT 128
 
-uint16_t adc_raw_sample_array[ADC_RAW_SAMPLE_CNT+100] __attribute__ ((aligned (4)));
+volatile uint32_t dma_irq_cnt = 0;
+volatile uint16_t adc_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
+volatile uint16_t display_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
+volatile uint16_t sample_min = 0;
+volatile uint16_t sample_max = 0;
+volatile uint16_t adc_slow_values[2] __attribute__ ((aligned (4)));
+#define LOW_PASS_BITS 8
+
+int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p)
+{
+  int32_t n;
+  n = ((1<<LOW_PASS_BITS)-p) * (*a) + p * x ;
+  n >>= LOW_PASS_BITS;
+  *a = n;
+  return n;
+}
+
+volatile int32_t varpot_lp_state = 0;
+volatile uint16_t varpot = 0;   /* PA0, ADC_IN0 */
+volatile uint16_t refint = 0;   /* VREFINT, ch 13 (~1212 mV) */
+
+void copy_samples_to_display(void)
+{
+  uint16_t min_val = 4095;
+  uint16_t max_val = 0;
+  for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+  {
+    uint16_t val = adc_sample_array[i];
+    display_sample_array[i] = val;
+    if ( val < min_val )
+      min_val = val;
+    if ( val > max_val )
+      max_val = val;
+  }
+  sample_min = min_val;
+  sample_max = max_val;
+}
+
+void adc_prepare_sample_sequence(void)
+{
+  /* Stop any active conversion */
+  if ( ADC1->CR & ADC_CR_ADSTART )
+  {
+    ADC1->CR |= ADC_CR_ADSTP;
+    while ( ADC1->CR & ADC_CR_ADSTP )
+      ;
+  }
+
+  /* Dummy read */
+  (void)ADC1->DR;
+
+  /* Select Channel 3 (PA3, Current Sense) */
+  ADC1->CHSELR = 1 << 3;
+
+  /* Sampling time for current sense: 12.5 ADC cycles */
+  ADC1->SMPR &= ~ADC_SMPR_SMP1;
+  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_1;
+
+  /* Configure ADC: one-shot DMA mode, continuous conversion */
+  ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
+  ADC1->CFGR1 |= ADC_CFGR1_DMAEN;     /* Enable DMA in ADC */
+  ADC1->CFGR1 |= ADC_CFGR1_CONT;      /* Continuous conversion */
+
+  /* Configure hardware trigger TRG3 (TIM3_TRGO) on rising edge */
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTSEL;
+  ADC1->CFGR1 |= ADC_CFGR1_EXTSEL_0 | ADC_CFGR1_EXTSEL_1;   /* 011: TRG3 = TIM3_TRGO */
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;
+  ADC1->CFGR1 |= ADC_CFGR1_EXTEN_0;                          /* 01: Rising edge */
+
+  /* Configure DMA1 Channel 1 for ADC_SAMPLE_CNT transfers */
+  DMA1_Channel1->CCR = 0;             /* Disable channel */
+  DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1; /* Clear flags */
+  DMA1_Channel1->CNDTR = ADC_SAMPLE_CNT;
+  DMA1_Channel1->CPAR = (uint32_t)&(ADC1->DR);
+  DMA1_Channel1->CMAR = (uint32_t)adc_sample_array;
+  DMA1_Channel1->CCR = DMA_CCR_PL        /* Highest priority */
+                     | DMA_CCR_TCIE      /* Transfer Complete Interrupt Enable */
+                     | DMA_CCR_MINC      /* Memory increment */
+                     | DMA_CCR_MSIZE_0   /* 16-bit memory access */
+                     | DMA_CCR_PSIZE_0   /* 16-bit peripheral access */
+                     | DMA_CCR_EN;       /* Enable DMA Channel 1 */
+
+  /* Arm the ADC: waiting for TIM3 TRGO */
+  ADC1->CR |= ADC_CR_ADSTART;
+}
+
+/*
+  Start software-triggered DMA sequence to read PA0 (varpot) and CH13 (bandgap reference).
+  Non-blocking: starts ADC and exits; completion triggers DMA1_Channel1_IRQHandler.
+*/
+void adc_start_slow_sequence(void)
+{
+  /* Stop continuous mode from previous phase if still active */
+  if ( ADC1->CR & ADC_CR_ADSTART )
+  {
+    ADC1->CR |= ADC_CR_ADSTP;
+    while ( ADC1->CR & ADC_CR_ADSTP )
+      ;
+  }
+
+  /* Dummy read */
+  (void)ADC1->DR;
+
+  /* Select Channel 0 (PA0, Varpot) and Channel 13 (VREFINT, Bandgap) */
+  ADC1->CHSELR = (1 << 0) | (1 << 13);
+
+  /* Sampling time for slow channels: 39.5 ADC cycles */
+  ADC1->SMPR &= ~ADC_SMPR_SMP1;
+  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;
+
+  /* Configure ADC: one-shot DMA mode, single sequence (not continuous), software triggered */
+  ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
+  ADC1->CFGR1 |= ADC_CFGR1_DMAEN;     /* Enable DMA in ADC */
+  ADC1->CFGR1 &= ~ADC_CFGR1_CONT;     /* Single scan of the 2 channels */
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;    /* Software trigger */
+
+  /* Configure DMA1 Channel 1 for 2 transfers into adc_slow_values */
+  DMA1_Channel1->CCR = 0;             /* Disable channel */
+  DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1; /* Clear flags */
+  DMA1_Channel1->CNDTR = 2;
+  DMA1_Channel1->CPAR = (uint32_t)&(ADC1->DR);
+  DMA1_Channel1->CMAR = (uint32_t)adc_slow_values;
+  DMA1_Channel1->CCR = DMA_CCR_PL        /* Highest priority */
+                     | DMA_CCR_TCIE      /* Transfer Complete Interrupt Enable */
+                     | DMA_CCR_MINC      /* Memory increment */
+                     | DMA_CCR_MSIZE_0   /* 16-bit memory access */
+                     | DMA_CCR_PSIZE_0   /* 16-bit peripheral access */
+                     | DMA_CCR_EN;       /* Enable DMA Channel 1 */
+
+  /* Start conversion immediately */
+  ADC1->CR |= ADC_CR_ADSTART;
+}
+
+void adc_sequence_init(void)
+{
+  /* Connect DMAMUX1 Channel 0 to ADC (DMA Request ID 5 = ADC) */
+  DMAMUX1_Channel0->CCR = 5 << DMAMUX_CxCR_DMAREQ_ID_Pos;
+
+  /* Enable DMA1 Channel 1 interrupt in NVIC */
+  NVIC_SetPriority(DMA1_Channel1_IRQn, 1);
+  NVIC_EnableIRQ(DMA1_Channel1_IRQn);
+
+  /* Arm the first sample sequence */
+  adc_prepare_sample_sequence();
+}
+
+/*
+  DMA1_Channel1_IRQHandler:
+  - If ADC1->CHSELR == (1<<3): Phase A (128 samples PA3) completed
+    -> copy samples to display buffer, compute min/max
+    -> start Phase B (PA0 & CH13) via DMA
+  - Else: Phase B completed
+    -> store varpot & refint
+    -> re-arm Phase A for next TIM3 UEV
+*/
+void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
+{
+  DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1;  /* Clear DMA transfer complete flag */
+  dma_irq_cnt++;
+
+  if ( ADC1->CHSELR == (1 << 3) )
+  {
+    copy_samples_to_display();
+    adc_start_slow_sequence();
+  }
+  else
+  {
+    varpot = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 11);
+    refint = adc_slow_values[1];
+
+    adc_prepare_sample_sequence();
+  }
+}
 
 
 const char *U32ToHex(uint32_t value)
@@ -211,40 +383,55 @@ uint32_t debug_enabled = 0;
 
 void drawDisplay(void)
 {
-  uint16_t refint = adc_get_value(13);  // bandgap reference 1212mV
-  uint16_t supply = (4095UL*1212UL)/refint;
-
+  uint16_t supply = refint > 0 ? (4095UL*1212UL)/refint : 0;
 
   u8g2_SetFont(&u8g2, u8g2_font_6x12_tf);
   u8g2_ClearBuffer(&u8g2);
-  u8g2_DrawStr(&u8g2, 0,12, "STM32G031");
-  u8g2_DrawStr(&u8g2, 70,12, u8x8_u8toa(SystemCoreClock/1000000, 2));
-  u8g2_DrawStr(&u8g2, 85,12, "MHz");
 
-  /*
-  u8g2_DrawStr(&u8g2, 0,24, "APBENR1:");
-  u8g2_DrawStr(&u8g2, 50,24, U32ToHex(RCC->APBENR1));
+  /* Line 1: PA0 (Varpot), Duty, System Clock */
+  u8g2_DrawStr(&u8g2, 0, 10, "P0:");
+  u8g2_DrawStr(&u8g2, 18, 10, u8x8_u16toa(varpot, 4));
+  u8g2_DrawStr(&u8g2, 46, 10, "D:");
+  u8g2_DrawStr(&u8g2, 58, 10, u8x8_u16toa(tim3_duty, 4));
+  u8g2_DrawStr(&u8g2, 86, 10, u8x8_u8toa(SystemCoreClock/1000000, 2));
+  u8g2_DrawStr(&u8g2, 100, 10, "MHz");
 
-  u8g2_DrawStr(&u8g2, 0,36, "ACR:");
-  u8g2_DrawStr(&u8g2, 50,36, U32ToHex(acr));
-  */
-  
-  u8g2_DrawStr(&u8g2, 0,36, "Duty:");
-  u8g2_DrawStr(&u8g2, 75,36, u8x8_u16toa(tim3_duty, 5));
+  /* Line 2: Supply voltage, Sample min and max */
+  u8g2_DrawStr(&u8g2, 0, 20, "V:");
+  u8g2_DrawStr(&u8g2, 14, 20, u8x8_u16toa(supply, 4));
+  u8g2_DrawStr(&u8g2, 44, 20, "m:");
+  u8g2_DrawStr(&u8g2, 56, 20, u8x8_u16toa(sample_min, 4));
+  u8g2_DrawStr(&u8g2, 86, 20, "M:");
+  u8g2_DrawStr(&u8g2, 98, 20, u8x8_u16toa(sample_max, 4));
 
-  u8g2_DrawStr(&u8g2, 0,48, "PA0:");
-  u8g2_DrawStr(&u8g2, 75,48, u8x8_u16toa(adc_get_value(0), 5));
+  /* Separator line between status text and waveform graph */
+  u8g2_DrawHLine(&u8g2, 0, 22, 128);
 
-  
-  //u8g2_DrawStr(&u8g2, 0,36, "SysTick:");
-  //u8g2_DrawStr(&u8g2, 75,36, u8x8_u16toa(SysTickCount, 5));
+  /* Waveform graph: auto-scaled to sample_min..sample_max over y = 24..63 */
+  #define GRAPH_Y_TOP 24
+  #define GRAPH_Y_BOTTOM 63
+  #define GRAPH_HEIGHT (GRAPH_Y_BOTTOM - GRAPH_Y_TOP)
 
+  uint16_t min_v = sample_min;
+  uint16_t max_v = sample_max;
+  uint32_t diff = max_v - min_v;
 
-  u8g2_DrawStr(&u8g2, 0,60, "Supply (mV):");
-  u8g2_DrawStr(&u8g2, 75,60, u8x8_u16toa(supply, 4));
-  
-  
-  
+  for ( uint16_t x = 0; x < ADC_SAMPLE_CNT && x < 128; x++ )
+  {
+    uint16_t val = display_sample_array[x];
+    uint8_t y;
+    if ( diff > 0 )
+    {
+      uint32_t normalized = (uint32_t)(val - min_v) * GRAPH_HEIGHT;
+      y = GRAPH_Y_BOTTOM - (normalized / diff);
+    }
+    else
+    {
+      y = GRAPH_Y_BOTTOM - (GRAPH_HEIGHT / 2);
+    }
+    u8g2_DrawPixel(&u8g2, x, y);
+  }
+
   u8g2_SendBuffer(&u8g2);
 }
 
@@ -280,46 +467,77 @@ void SWD_Enable(void)
 #define ADC_BIT_CNT 12
 #define ADC_MAX ((1<<ADC_BIT_CNT)-1)
 #define VAR_POT_ZERO_RANGE 10
+#define VAR_POT_SLEEP_RANGE 6
 
 void set_duty_by_var_pot(void)
 {
-    uint16_t adc = adc_get_value(0);  // 12 Bit
+    uint16_t adc = varpot;
     uint32_t adc_zero_range = (ADC_MAX * VAR_POT_ZERO_RANGE) / 100;
-    uint32_t low_bound = (ADC_MAX / 2) - (adc_zero_range / 2);
-    uint32_t high_bound = (ADC_MAX / 2) + (adc_zero_range / 2);
+    uint32_t adc_sleep_range = (ADC_MAX * VAR_POT_SLEEP_RANGE) / 100;
+    
+    uint32_t duty_low = (ADC_MAX / 2) - (adc_zero_range / 2);
+    uint32_t duty_high = (ADC_MAX / 2) + (adc_zero_range / 2);
+
+    uint32_t sleep_low = (ADC_MAX / 2) - (adc_sleep_range / 2);
+    uint32_t sleep_high = (ADC_MAX / 2) + (adc_sleep_range / 2);
     
     tim3_duty = 0;
     uint16_t inv = 0;
+    uint8_t sleep = 0;
 
-    if ( adc <= low_bound )
+    if ( adc <= duty_low )
     {
       inv = 1;
-      if ( low_bound > 0 )
+      sleep = 0;
+      if ( duty_low > 0 )
       {
-        tim3_duty = ((uint32_t)(low_bound - adc) * TIM3_ARR) / low_bound;
+        tim3_duty = ((uint32_t)(duty_low - adc) * TIM3_ARR) / duty_low;
       }
       else
       {
         tim3_duty = TIM3_ARR;
       }
     }
-    else if ( adc < high_bound )
+    else if ( adc < sleep_low )
     {
       inv = 0;
+      sleep = 0;
+      tim3_duty = 0;
+    }
+    else if ( adc <= sleep_high )
+    {
+      inv = 0;
+      sleep = 1; /* Sleep mode active */
+      tim3_duty = 0;
+    }
+    else if ( adc < duty_high )
+    {
+      inv = 0;
+      sleep = 0;
       tim3_duty = 0;
     }
     else
     {
       inv = 0;
-      uint32_t span = ADC_MAX - high_bound;
+      sleep = 0;
+      uint32_t span = ADC_MAX - duty_high;
       if ( span > 0 )
       {
-        tim3_duty = ((uint32_t)(adc - high_bound) * TIM3_ARR) / span;
+        tim3_duty = ((uint32_t)(adc - duty_high) * TIM3_ARR) / span;
       }
       else
       {
         tim3_duty = TIM3_ARR;
       }
+    }
+
+    if ( sleep )
+    {
+      GPIOA->BSRR = GPIO_BSRR_BR4; /* nSLEEP low (sleep mode) */
+    }
+    else
+    {
+      GPIOA->BSRR = GPIO_BSRR_BS4; /* nSLEEP high (wake driver) */
     }
       
     tim3_set_duty(tim3_duty, inv);
@@ -346,6 +564,12 @@ int main()
   
   adc_init();
   initDisplay();
+
+  /* Initial read so varpot and refint have valid values before first TIM3 period */
+  varpot = adc_get_value(0);
+  refint = adc_get_value(13);
+
+  adc_sequence_init();
   tim3_init(150);
 
 
@@ -353,7 +577,7 @@ int main()
 
   for(;;)
   {     
-    adc_get_multiple_values(adc_raw_sample_array, ADC_RAW_SAMPLE_CNT, 0);
+    // adc_get_multiple_values(adc_raw_sample_array, ADC_RAW_SAMPLE_CNT, 0);
 
     drawDisplay();
     
