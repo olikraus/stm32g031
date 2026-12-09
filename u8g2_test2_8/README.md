@@ -22,4 +22,9 @@
 
 ## Board Picture
 
+Inital setup for the STM32G0:
+
 ![stm32g031_test2_board.jpg](stm32g031_test2_board.jpg)
+
+Full test with DRV8876, OLED and DC-motor
+![stm32g031_drv8876_prototype.jpg](stm32g031_drv8876_prototype.jpg)
