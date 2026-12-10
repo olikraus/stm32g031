@@ -88,8 +88,33 @@ uint8_t u8x8_gpio_and_delay_stm32g0(u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, 
 #define TIM3_BIT_CNT 11
 #define TIM3_ARR ((1<<(TIM3_BIT_CNT))-1)
 
+volatile uint16_t current_pwm_hz = 500;
+
+/*
+  WARNING: The PWM frequency (f_pwm) must be between 500 Hz and 10,000 Hz.
+  - Below 500 Hz, the 128 ADC samples will complete in less than 75% of the period.
+  - Above 10,000 Hz, 128 ADC samples cannot finish within the short PWM period.
+*/
+uint32_t get_smpr_setting(uint32_t f_pwm) {
+  if (f_pwm < 500) f_pwm = 500;
+  if (f_pwm > 10000) f_pwm = 10000;
+
+  int32_t ideal = (93750 / f_pwm) - 12; // 12.5 rounded
+  
+  if (ideal >= 160) return 7; // 160.5 cycles (Code 7) -> f_pwm <= 543 Hz
+  if (ideal >= 79)  return 6; // 79.5 cycles  (Code 6) -> 544 Hz <= f_pwm <= 1013 Hz
+  if (ideal >= 39)  return 5; // 39.5 cycles  (Code 5) -> 1014 Hz <= f_pwm <= 1785 Hz
+  if (ideal >= 19)  return 4; // 19.5 cycles  (Code 4) -> 1786 Hz <= f_pwm <= 3348 Hz
+  if (ideal >= 12)  return 3; // 12.5 cycles  (Code 3) -> 3349 Hz <= f_pwm <= 5000 Hz
+  if (ideal >= 7)   return 2; // 7.5 cycles   (Code 2) -> 5000 Hz <  f_pwm <= 7812 Hz
+  if (ideal >= 3)   return 1; // 3.5 cycles   (Code 1) -> 7812 Hz <  f_pwm <= 13888 Hz
+  return 0;                   // 1.5 cycles   (Code 0) -> f_pwm >  13888 Hz
+}
+
 void tim3_init(uint16_t hz)
 {
+  /* WARNING: hz (PWM frequency) should be between 500 and 10000 Hz for optimal ADC sampling */
+  current_pwm_hz = hz;
   uint16_t prescaler = (SystemCoreClock >> TIM3_BIT_CNT)/(uint32_t)hz;
   if ( prescaler == 0 )
     prescaler = 1;
@@ -267,15 +292,38 @@ void adc_prepare_sample_sequence(void)
       ;
   }
 
+  /* Disable ADC to allow safe configuration of CKMODE */
+  if ( ADC1->CR & ADC_CR_ADEN )
+  {
+    ADC1->CR |= ADC_CR_ADDIS;
+    while ( ADC1->CR & ADC_CR_ADEN )
+      ;
+  }
+
+  /* Set ADC clock mode to PCLK/4 = 16 MHz */
+  ADC1->CFGR2 &= ~ADC_CFGR2_CKMODE;
+  ADC1->CFGR2 |= ADC_CFGR2_CKMODE_1;
+
+  /* Re-enable ADC and wait for ADRDY */
+  ADC1->CR |= ADC_CR_ADEN;
+  while ( !(ADC1->ISR & ADC_ISR_ADRDY) )
+    ;
+
   /* Dummy read */
   (void)ADC1->DR;
 
   /* Select Channel 3 (PA3, Current Sense) */
   ADC1->CHSELR = 1 << 3;
 
-  /* Sampling time for current sense: 12.5 ADC cycles */
+  /* 
+    Goal: The 128 samples span approximately 75% (3/4) of the PWM period.
+    Max range of the 128 samples is kept below 90% of the PWM period to 
+    leave sufficient time for copying the array, reading the varpot, and 
+    reading the bandgap reference in the DMA interrupt handler.
+  */
+  uint32_t smpr_code = get_smpr_setting(current_pwm_hz);
   ADC1->SMPR &= ~ADC_SMPR_SMP1;
-  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_1;
+  ADC1->SMPR |= (smpr_code << ADC_SMPR_SMP1_Pos);
 
   /* Configure ADC: one-shot DMA mode, continuous conversion */
   ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
@@ -539,7 +587,7 @@ void set_duty_by_var_pot(void)
     else if ( adc <= sleep_high )
     {
       tim3_duty = 0;
-      drv8876_set_coast_probe(10); /* 10 ticks probe pulse at UEV, then Coast */
+      drv8876_set_coast_probe(50); /* 50 ticks (~48.8 us) probe pulse at UEV */
     }
     else if ( adc < duty_high )
     {
