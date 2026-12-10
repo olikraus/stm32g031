@@ -158,11 +158,25 @@ void tim3_init(uint16_t hz)
   duty:
     0 .. (1<<TIM3_BIT_CNT)-1
 */
+volatile char driver_mode_current_char = 'C';
+volatile char driver_mode_requested_char = 'C';
 volatile char motor_state_char = 'C';
+volatile uint16_t current_duty = 0;
+volatile uint16_t current_probe_ticks = 25;
+volatile uint16_t tim3_duty = 0;
 
 volatile uint8_t is_transition_last_cycle = 0;
 volatile uint8_t is_transition_seen = 0;
+volatile uint8_t is_load_last_cycle = 0;
+volatile uint8_t is_load_seen = 0;
 volatile uint8_t is_fault = 0;
+
+#define PROBE_STATE_TRANSITION 0
+#define PROBE_STATE_LOAD 1
+#define TRANSITION_THRESHOLD 410
+#define LOAD_THRESHOLD 410
+
+volatile uint8_t probe_state = PROBE_STATE_TRANSITION;
 
 void fault_exti_init(void)
 {
@@ -189,50 +203,75 @@ void __attribute__ ((interrupt, used)) EXTI4_15_IRQHandler(void)
   }
 }
 
+void drv8876_set_forward(void)
+{
+  driver_mode_current_char = 'F';
+  motor_state_char = 'F';
+  is_transition_seen = 0;
+  is_load_seen = 0;
+  uint16_t duty = tim3_duty;
+  if ( duty > TIM3_ARR )
+    duty = TIM3_ARR;
+  /* Forward: IN1 (CH2, PA7) = High (1, Forced Active 5), IN2 (CH1, PA6) = PWM Mode 2 (7) */
+  TIM3->CCMR1 = (7 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
+  TIM3->CCR1 = duty;
+  TIM3->CCR2 = 0;
+}
+
+void drv8876_set_reverse(void)
+{
+  driver_mode_current_char = 'R';
+  motor_state_char = 'R';
+  is_transition_seen = 0;
+  is_load_seen = 0;
+  uint16_t duty = tim3_duty;
+  if ( duty > TIM3_ARR )
+    duty = TIM3_ARR;
+  /* Reverse: IN1 (CH2, PA7) = PWM Mode 2 (7), IN2 (CH1, PA6) = High (1, Forced Active 5) */
+  TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (7 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+  TIM3->CCR1 = 0;
+  TIM3->CCR2 = duty;
+}
+
 void drv8876_set_break(void)
 {
+  driver_mode_current_char = 'B';
   motor_state_char = 'B';
   is_transition_seen = 0;
+  is_load_seen = 0;
   /* Break: IN1 = 1, IN2 = 1 (Both outputs forced active/high, OCxM = 5) */
   TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos);
   TIM3->CCR1 = 0;
   TIM3->CCR2 = 0;
 }
 
-void drv8876_set_drive(uint16_t duty, uint8_t is_backward)
+void drv8876_set_coast_transition_probe(uint16_t probe_ticks)
 {
-  if ( duty > TIM3_ARR )
-    duty = TIM3_ARR;
-
-  if ( is_backward )
-  {
-    motor_state_char = 'R';
-    is_transition_seen = 0;
-    /* Reverse: IN1 (CH2, PA7) = PWM Mode 2 (7), IN2 (CH1, PA6) = High (1, Forced Active 5) */
-    TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (7 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
-    TIM3->CCR1 = 0;
-    TIM3->CCR2 = duty;
-  }
-  else
-  {
-    motor_state_char = 'F';
-    is_transition_seen = 0;
-    /* Forward: IN1 (CH2, PA7) = High (1, Forced Active 5), IN2 (CH1, PA6) = PWM Mode 2 (7) */
-    TIM3->CCMR1 = (7 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
-    TIM3->CCR1 = duty;
-    TIM3->CCR2 = 0;
-  }
-}
-
-void drv8876_set_coast_probe(uint16_t probe_ticks)
-{
+  driver_mode_current_char = 'C';
   motor_state_char = 'C';
+  probe_state = PROBE_STATE_TRANSITION;
   if ( probe_ticks > TIM3_ARR )
     probe_ticks = TIM3_ARR;
+  current_probe_ticks = probe_ticks;
 
-  /* Coast with Probe: IN1 (CH2) = PWM Mode 1 (6), IN2 (CH1) = PWM Mode 1 (6) */
+  /* Coast with Transition Probe: IN1 (CH2) and IN2 (CH1) in PWM Mode 1 (6), both pulse high */
   TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
   TIM3->CCR1 = probe_ticks;
+  TIM3->CCR2 = probe_ticks;
+}
+
+void drv8876_set_coast_load_probe(uint16_t probe_ticks)
+{
+  driver_mode_current_char = 'C';
+  motor_state_char = 'C';
+  probe_state = PROBE_STATE_LOAD;
+  if ( probe_ticks > TIM3_ARR )
+    probe_ticks = TIM3_ARR;
+  current_probe_ticks = probe_ticks;
+
+  /* Coast with Load Probe: IN1 (CH2) pulses high, IN2 (CH1) = 0 */
+  TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+  TIM3->CCR1 = 0;
   TIM3->CCR2 = probe_ticks;
 }
 
@@ -241,7 +280,6 @@ void drv8876_set_coast_probe(uint16_t probe_ticks)
 
 u8g2_t u8g2;
 volatile unsigned long SysTickCount = 0;
-volatile uint16_t tim3_duty = 0;
 
 
 void __attribute__ ((interrupt, used)) SysTick_Handler(void)
@@ -519,23 +557,47 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   {
     copy_samples_to_display();
     
-    uint8_t sample_exceeded_threshold = 0;
-    for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+    if ( driver_mode_current_char == 'C' )
     {
-      if ( adc_sample_array[i] > 410 )
+      if ( probe_state == PROBE_STATE_TRANSITION )
       {
-        sample_exceeded_threshold = 1;
-        break;
+        uint8_t sample_exceeded_threshold = 0;
+        for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+        {
+          if ( adc_sample_array[i] > TRANSITION_THRESHOLD )
+          {
+            sample_exceeded_threshold = 1;
+            break;
+          }
+        }
+
+        uint8_t fault_detected = is_fault;
+        is_fault = 0; /* clear is_fault right after checking */
+
+        is_transition_last_cycle = (sample_exceeded_threshold || fault_detected) ? 1 : 0;
+        if ( is_transition_last_cycle )
+        {
+          is_transition_seen = 1; /* sticky flag */
+        }
       }
-    }
+      else
+      {
+        uint8_t load_exceeded = 0;
+        for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+        {
+          if ( adc_sample_array[i] > LOAD_THRESHOLD )
+          {
+            load_exceeded = 1;
+            break;
+          }
+        }
 
-    uint8_t fault_detected = is_fault;
-    is_fault = 0; /* clear is_fault right after checking */
-
-    is_transition_last_cycle = (sample_exceeded_threshold || fault_detected) ? 1 : 0;
-    if ( is_transition_last_cycle )
-    {
-      is_transition_seen = 1; /* sticky flag */
+        is_load_last_cycle = load_exceeded ? 1 : 0;
+        if ( is_load_last_cycle )
+        {
+          is_load_seen = 1; /* sticky flag */
+        }
+      }
     }
 
     adc_start_slow_sequence();
@@ -544,6 +606,61 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   {
     varpot = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 11);
     refint = adc_slow_values[1];
+
+    /* Check if a mode change is requested */
+    if ( driver_mode_requested_char != driver_mode_current_char )
+    {
+      if ( driver_mode_requested_char == 'F' )
+      {
+        drv8876_set_forward();
+      }
+      else if ( driver_mode_requested_char == 'R' )
+      {
+        drv8876_set_reverse();
+      }
+      else if ( driver_mode_requested_char == 'B' )
+      {
+        drv8876_set_break();
+      }
+      else if ( driver_mode_requested_char == 'C' )
+      {
+        drv8876_set_coast_transition_probe(current_probe_ticks);
+      }
+    }
+    else
+    {
+      if ( driver_mode_current_char == 'F' )
+      {
+        uint16_t duty = tim3_duty;
+        if ( duty > TIM3_ARR ) duty = TIM3_ARR;
+        TIM3->CCR1 = duty;
+      }
+      else if ( driver_mode_current_char == 'R' )
+      {
+        uint16_t duty = tim3_duty;
+        if ( duty > TIM3_ARR ) duty = TIM3_ARR;
+        TIM3->CCR2 = duty;
+      }
+      else if ( driver_mode_current_char == 'C' )
+      {
+        /* Already in Coast mode: process probe state machine alternation */
+        if ( is_transition_seen )
+        {
+          drv8876_set_coast_transition_probe(current_probe_ticks);
+        }
+        else
+        {
+          if ( probe_state == PROBE_STATE_TRANSITION )
+          {
+            drv8876_set_coast_load_probe(current_probe_ticks);
+          }
+          else
+          {
+            drv8876_set_coast_transition_probe(current_probe_ticks);
+          }
+        }
+      }
+    }
 
     adc_prepare_sample_sequence();
   }
@@ -578,19 +695,21 @@ void drawDisplay(void)
   u8g2_SetFont(&u8g2, u8g2_font_6x12_tf);
   u8g2_ClearBuffer(&u8g2);
 
-  /* Line 1: PA0 (Varpot), State (F/R/C), Duty, t & T transition flags */
+  /* Line 1: PA0 (Varpot), State (F/R/C), Duty, simplified tTlL flags */
   char state_str[2] = {motor_state_char, 0};
-  char t_str[2] = {'0' + is_transition_last_cycle, 0};
-  char T_str[2] = {'0' + is_transition_seen, 0};
+  char flags_str[5] = {
+    is_transition_last_cycle ? 't' : ' ',
+    is_transition_seen ? 'T' : ' ',
+    is_load_last_cycle ? 'l' : ' ',
+    is_load_seen ? 'L' : ' ',
+    0
+  };
   u8g2_DrawStr(&u8g2, 0, 10, "P0:");
   u8g2_DrawStr(&u8g2, 18, 10, u8x8_u16toa(varpot, 4));
   u8g2_DrawStr(&u8g2, 44, 10, state_str);
   u8g2_DrawStr(&u8g2, 54, 10, "D:");
   u8g2_DrawStr(&u8g2, 66, 10, u8x8_u16toa(tim3_duty, 4));
-  u8g2_DrawStr(&u8g2, 92, 10, "t:");
-  u8g2_DrawStr(&u8g2, 100, 10, t_str);
-  u8g2_DrawStr(&u8g2, 110, 10, "T:");
-  u8g2_DrawStr(&u8g2, 118, 10, T_str);
+  u8g2_DrawStr(&u8g2, 96, 10, flags_str);
 
   /* Line 2: Supply voltage, Sample min and max */
   u8g2_DrawStr(&u8g2, 0, 20, "V:");
@@ -689,22 +808,24 @@ void set_duty_by_var_pot(void)
       {
         tim3_duty = TIM3_ARR;
       }
-      drv8876_set_drive(tim3_duty, 1);
+      current_duty = tim3_duty;
+      driver_mode_requested_char = 'R';
     }
     else if ( adc < sleep_low )
     {
       tim3_duty = 0;
-      drv8876_set_break();
+      driver_mode_requested_char = 'B';
     }
     else if ( adc <= sleep_high )
     {
       tim3_duty = 0;
-      drv8876_set_coast_probe(25); /* 25 ticks probe pulse at UEV */
+      current_probe_ticks = 25;
+      driver_mode_requested_char = 'C';
     }
     else if ( adc < duty_high )
     {
       tim3_duty = 0;
-      drv8876_set_break();
+      driver_mode_requested_char = 'B';
     }
     else
     {
@@ -717,7 +838,8 @@ void set_duty_by_var_pot(void)
       {
         tim3_duty = TIM3_ARR;
       }
-      drv8876_set_drive(tim3_duty, 0);
+      current_duty = tim3_duty;
+      driver_mode_requested_char = 'F';
     }
 
     /* nSLEEP (PA4) kept permanently High */
