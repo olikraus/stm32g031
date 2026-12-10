@@ -282,6 +282,111 @@ void copy_samples_to_display(void)
   sample_max = max_val;
 }
 
+void local_adc_init(void)
+{
+  short i;
+
+  /* DMA Clock Enable & Reset */
+  RCC->AHBENR |= RCC_AHBENR_DMA1EN;
+  __NOP(); __NOP();
+  RCC->AHBRSTR |= RCC_AHBRSTR_DMA1RST;
+  __NOP(); __NOP();
+  RCC->AHBRSTR &= ~RCC_AHBRSTR_DMA1RST;
+  __NOP(); __NOP();
+
+  /* ADC Clock Enable & Reset */
+  RCC->APBENR2 |= RCC_APBENR2_ADCEN;
+  __NOP(); __NOP();
+  RCC->APBRSTR2 |= RCC_APBRSTR2_ADCRST;
+  __NOP(); __NOP();
+  RCC->APBRSTR2 &= ~RCC_APBRSTR2_ADCRST;
+  __NOP(); __NOP();
+
+  /* ADC Basic Setup */
+  ADC1->IER = 0;
+  
+  /* Set ADC clock mode to PCLK/4 = 16 MHz while ADC is disabled */
+  ADC1->CFGR2 &= ~ADC_CFGR2_CKMODE;
+  ADC1->CFGR2 |= ADC_CFGR2_CKMODE_1;
+
+  /* Disable oversampler */
+  ADC1->CFGR2 &= ~ADC_CFGR2_OVSE;
+  ADC1->CFGR2 &= ~ADC_CFGR2_OVSS;
+  ADC1->CFGR2 &= ~ADC_CFGR2_OVSR;
+
+  /* Enable ADC voltage regulator */
+  ADC1->CR |= ADC_CR_ADVREGEN;
+  delay_micro_seconds(20);
+
+  /* Wake up VREFINT and temperature sensor */
+  ADC->CCR &= ~ADC_CCR_PRESC;
+  ADC->CCR |= ADC_CCR_VREFEN | ADC_CCR_TSEN;
+  __NOP(); __NOP();
+
+  /* Calibration */
+  if ((ADC1->CR & ADC_CR_ADEN) != 0)
+  {
+    ADC1->CR &= (uint32_t)(ADC_CR_ADDIS);
+  }
+  
+  ADC1->CR |= ADC_CR_ADCAL;
+  while ((ADC1->ISR & ADC_ISR_EOCAL) == 0)
+    ;
+  ADC1->ISR |= ADC_ISR_EOCAL;
+
+  for( i = 0; i < 64; i++ )
+    __NOP();
+
+  /* Result configuration */
+  ADC1->CFGR1 &= ~ADC_CFGR1_ALIGN;
+  ADC1->CFGR1 &= ~ADC_CFGR1_RES;
+
+  /* Enable ADC */
+  ADC1->ISR |= ADC_ISR_ADRDY;
+  ADC1->CR |= ADC_CR_ADEN;
+  while ((ADC1->ISR & ADC_ISR_ADRDY) == 0)
+    ;
+}
+
+uint16_t local_adc_get_value(uint8_t ch)
+{
+  uint32_t dummyread __attribute__((unused));
+  unsigned short timeout = 20000;
+  
+  if ( (ADC1->CR & ADC_CR_ADEN)==0 )
+  {
+    local_adc_init();
+    return 0;
+  }
+
+  /* stop any pending conversion */
+  ADC1->CR |= ADC_CR_ADSTP;
+  while( ADC1->CR & ADC_CR_ADSTP )
+      ;
+
+  dummyread = ADC1->DR;
+
+  /* CONFIGURE ADC for software single conversion */
+  ADC1->CFGR1 &= ~ADC_CFGR1_DMAEN;
+  ADC1->CFGR1 &= ~ADC_CFGR1_CONT;
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;
+  ADC1->CHSELR = 1 << ch;
+  
+  ADC1->SMPR &= ~ADC_SMPR_SMP1;
+  ADC1->SMPR &= ~ADC_SMPR_SMP2;
+  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;              // 39.5 ADC clock cycles
+
+  /* DO CONVERSION */
+  ADC1->CR |= ADC_CR_ADSTART;
+  while ((ADC1->ISR & ADC_ISR_EOC) == 0)
+  {
+    if ( timeout == 0 )
+      return 0;
+    timeout--;
+  }
+  return ADC1->DR;
+}
+
 void adc_prepare_sample_sequence(void)
 {
   /* Stop any active conversion */
@@ -291,23 +396,6 @@ void adc_prepare_sample_sequence(void)
     while ( ADC1->CR & ADC_CR_ADSTP )
       ;
   }
-
-  /* Disable ADC to allow safe configuration of CKMODE */
-  if ( ADC1->CR & ADC_CR_ADEN )
-  {
-    ADC1->CR |= ADC_CR_ADDIS;
-    while ( ADC1->CR & ADC_CR_ADEN )
-      ;
-  }
-
-  /* Set ADC clock mode to PCLK/4 = 16 MHz */
-  ADC1->CFGR2 &= ~ADC_CFGR2_CKMODE;
-  ADC1->CFGR2 |= ADC_CFGR2_CKMODE_1;
-
-  /* Re-enable ADC and wait for ADRDY */
-  ADC1->CR |= ADC_CR_ADEN;
-  while ( !(ADC1->ISR & ADC_ISR_ADRDY) )
-    ;
 
   /* Dummy read */
   (void)ADC1->DR;
@@ -631,12 +719,12 @@ int main()
   SysTick->VAL = 0;
   SysTick->CTRL = 7;   /* enable, generate interrupt (SysTick_Handler), do not divide by 2 */
   
-  adc_init();
+  local_adc_init();
   initDisplay();
 
   /* Initial read so varpot and refint have valid values before first TIM3 period */
-  varpot = adc_get_value(0);
-  refint = adc_get_value(13);
+  varpot = local_adc_get_value(0);
+  refint = local_adc_get_value(13);
 
   adc_sequence_init();
   tim3_init(500);
