@@ -88,33 +88,8 @@ uint8_t u8x8_gpio_and_delay_stm32g0(u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, 
 #define TIM3_BIT_CNT 11
 #define TIM3_ARR ((1<<(TIM3_BIT_CNT))-1)
 
-volatile uint16_t current_pwm_hz = 500;
-
-/*
-  WARNING: The PWM frequency (f_pwm) must be between 500 Hz and 10,000 Hz.
-  - Below 500 Hz, the 128 ADC samples will complete in less than 75% of the period.
-  - Above 10,000 Hz, 128 ADC samples cannot finish within the short PWM period.
-*/
-uint32_t get_smpr_setting(uint32_t f_pwm) {
-  if (f_pwm < 500) f_pwm = 500;
-  if (f_pwm > 10000) f_pwm = 10000;
-
-  int32_t ideal = (93750 / f_pwm) - 12; // 12.5 rounded
-  
-  if (ideal >= 160) return 7; // 160.5 cycles (Code 7) -> f_pwm <= 543 Hz
-  if (ideal >= 79)  return 6; // 79.5 cycles  (Code 6) -> 544 Hz <= f_pwm <= 1013 Hz
-  if (ideal >= 39)  return 5; // 39.5 cycles  (Code 5) -> 1014 Hz <= f_pwm <= 1785 Hz
-  if (ideal >= 19)  return 4; // 19.5 cycles  (Code 4) -> 1786 Hz <= f_pwm <= 3348 Hz
-  if (ideal >= 12)  return 3; // 12.5 cycles  (Code 3) -> 3349 Hz <= f_pwm <= 5000 Hz
-  if (ideal >= 7)   return 2; // 7.5 cycles   (Code 2) -> 5000 Hz <  f_pwm <= 7812 Hz
-  if (ideal >= 3)   return 1; // 3.5 cycles   (Code 1) -> 7812 Hz <  f_pwm <= 13888 Hz
-  return 0;                   // 1.5 cycles   (Code 0) -> f_pwm >  13888 Hz
-}
-
 void tim3_init(uint16_t hz)
 {
-  /* WARNING: hz (PWM frequency) should be between 500 and 10000 Hz for optimal ADC sampling */
-  current_pwm_hz = hz;
   uint16_t prescaler = (SystemCoreClock >> TIM3_BIT_CNT)/(uint32_t)hz;
   if ( prescaler == 0 )
     prescaler = 1;
@@ -185,9 +160,39 @@ void tim3_init(uint16_t hz)
 */
 volatile char motor_state_char = 'C';
 
+volatile uint8_t is_transition_last_cycle = 0;
+volatile uint8_t is_transition_seen = 0;
+volatile uint8_t is_fault = 0;
+
+void fault_exti_init(void)
+{
+  /* Map EXTI line 8 to Port A (EXTI8) */
+  EXTI->EXTICR[2] &= ~(0xfUL << 8);
+
+  /* Enable falling-edge trigger for EXTI line 8 */
+  EXTI->FTSR1 |= EXTI_FTSR1_FT8;
+
+  /* Unmask interrupt for EXTI line 8 */
+  EXTI->IMR1 |= EXTI_IMR1_IM8;
+
+  /* Enable EXTI4_15 IRQ in NVIC */
+  NVIC_SetPriority(EXTI4_15_IRQn, 2);
+  NVIC_EnableIRQ(EXTI4_15_IRQn);
+}
+
+void __attribute__ ((interrupt, used)) EXTI4_15_IRQHandler(void)
+{
+  if ( EXTI->FPR1 & EXTI_FPR1_FPIF8 )
+  {
+    EXTI->FPR1 = EXTI_FPR1_FPIF8; /* Clear pending flag */
+    is_fault = 1;
+  }
+}
+
 void drv8876_set_break(void)
 {
   motor_state_char = 'B';
+  is_transition_seen = 0;
   /* Break: IN1 = 1, IN2 = 1 (Both outputs forced active/high, OCxM = 5) */
   TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos);
   TIM3->CCR1 = 0;
@@ -202,6 +207,7 @@ void drv8876_set_drive(uint16_t duty, uint8_t is_backward)
   if ( is_backward )
   {
     motor_state_char = 'R';
+    is_transition_seen = 0;
     /* Reverse: IN1 (CH2, PA7) = PWM Mode 2 (7), IN2 (CH1, PA6) = High (1, Forced Active 5) */
     TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (7 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
     TIM3->CCR1 = 0;
@@ -210,6 +216,7 @@ void drv8876_set_drive(uint16_t duty, uint8_t is_backward)
   else
   {
     motor_state_char = 'F';
+    is_transition_seen = 0;
     /* Forward: IN1 (CH2, PA7) = High (1, Forced Active 5), IN2 (CH1, PA6) = PWM Mode 2 (7) */
     TIM3->CCMR1 = (7 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
     TIM3->CCR1 = duty;
@@ -403,15 +410,8 @@ void adc_prepare_sample_sequence(void)
   /* Select Channel 3 (PA3, Current Sense) */
   ADC1->CHSELR = 1 << 3;
 
-  /* 
-    Goal: The 128 samples span approximately 75% (3/4) of the PWM period.
-    Max range of the 128 samples is kept below 90% of the PWM period to 
-    leave sufficient time for copying the array, reading the varpot, and 
-    reading the bandgap reference in the DMA interrupt handler.
-  */
-  uint32_t smpr_code = get_smpr_setting(current_pwm_hz);
+  /* Minimum sampling time (1.5 ADC cycles) for fast initial section sampling */
   ADC1->SMPR &= ~ADC_SMPR_SMP1;
-  ADC1->SMPR |= (smpr_code << ADC_SMPR_SMP1_Pos);
 
   /* Configure ADC: one-shot DMA mode, continuous conversion */
   ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
@@ -518,6 +518,26 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   if ( ADC1->CHSELR == (1 << 3) )
   {
     copy_samples_to_display();
+    
+    uint8_t sample_exceeded_threshold = 0;
+    for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+    {
+      if ( adc_sample_array[i] > 410 )
+      {
+        sample_exceeded_threshold = 1;
+        break;
+      }
+    }
+
+    uint8_t fault_detected = is_fault;
+    is_fault = 0; /* clear is_fault right after checking */
+
+    is_transition_last_cycle = (sample_exceeded_threshold || fault_detected) ? 1 : 0;
+    if ( is_transition_last_cycle )
+    {
+      is_transition_seen = 1; /* sticky flag */
+    }
+
     adc_start_slow_sequence();
   }
   else
@@ -558,15 +578,19 @@ void drawDisplay(void)
   u8g2_SetFont(&u8g2, u8g2_font_6x12_tf);
   u8g2_ClearBuffer(&u8g2);
 
-  /* Line 1: PA0 (Varpot), State (F/R/C), Duty, System Clock */
+  /* Line 1: PA0 (Varpot), State (F/R/C), Duty, t & T transition flags */
   char state_str[2] = {motor_state_char, 0};
+  char t_str[2] = {'0' + is_transition_last_cycle, 0};
+  char T_str[2] = {'0' + is_transition_seen, 0};
   u8g2_DrawStr(&u8g2, 0, 10, "P0:");
   u8g2_DrawStr(&u8g2, 18, 10, u8x8_u16toa(varpot, 4));
   u8g2_DrawStr(&u8g2, 44, 10, state_str);
   u8g2_DrawStr(&u8g2, 54, 10, "D:");
   u8g2_DrawStr(&u8g2, 66, 10, u8x8_u16toa(tim3_duty, 4));
-  u8g2_DrawStr(&u8g2, 94, 10, u8x8_u8toa(SystemCoreClock/1000000, 2));
-  u8g2_DrawStr(&u8g2, 108, 10, "M");
+  u8g2_DrawStr(&u8g2, 92, 10, "t:");
+  u8g2_DrawStr(&u8g2, 100, 10, t_str);
+  u8g2_DrawStr(&u8g2, 110, 10, "T:");
+  u8g2_DrawStr(&u8g2, 118, 10, T_str);
 
   /* Line 2: Supply voltage, Sample min and max */
   u8g2_DrawStr(&u8g2, 0, 20, "V:");
@@ -675,7 +699,7 @@ void set_duty_by_var_pot(void)
     else if ( adc <= sleep_high )
     {
       tim3_duty = 0;
-      drv8876_set_coast_probe(50); /* 50 ticks (~48.8 us) probe pulse at UEV */
+      drv8876_set_coast_probe(25); /* 25 ticks probe pulse at UEV */
     }
     else if ( adc < duty_high )
     {
@@ -728,6 +752,7 @@ int main()
 
   adc_sequence_init();
   tim3_init(500);
+  fault_exti_init();
 
 
   SWD_Enable();
