@@ -77,12 +77,12 @@ uint8_t u8x8_gpio_and_delay_stm32g0(u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, 
 /*===========================================*/
 
 /*
-  TIM3: PWM generation for DRV8876 (PH/EN mode)
-  - EN:  PA7 (TIM3_CH2, PWM speed control)
-  - PH:  PA6 (Direction / Phase GPIO output)
-  - SEP: PA4 (nSLEEP GPIO output, High to wake driver)
-  - POE: PA5 (PMODE GPIO output, Low to select PH/EN mode)
-  - FUT: PA8 (nFAULT GPIO input with pull-up)
+  TIM3: PWM generation for DRV8876 (IN1/IN2 mode)
+  - EN / IN1: PA7 (TIM3_CH2, PWM speed / control)
+  - PH / IN2: PA6 (TIM3_CH1, Direction / control)
+  - SEP:      PA4 (nSLEEP GPIO output, High to wake driver)
+  - POE:      PA5 (PMODE GPIO output, High to select IN1/IN2 mode)
+  - FUT:      PA8 (nFAULT GPIO input with pull-up)
 */
 
 #define TIM3_BIT_CNT 11
@@ -107,23 +107,24 @@ void tim3_init(uint16_t hz)
   GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD4;		/* No pullup/pulldown */
   GPIOA->BSRR = GPIO_BSRR_BS4;			/* Wake DRV8876 */
 
-  /*=== PA5: POE (PMODE) -> Output, Low to select PH/EN mode ===*/
+  /*=== PA5: POE (PMODE) -> Output, High to select IN1/IN2 mode ===*/
   GPIOA->MODER &= ~GPIO_MODER_MODE5;
   GPIOA->MODER |= GPIO_MODER_MODE5_0;		/* Output mode */
   GPIOA->OTYPER &= ~GPIO_OTYPER_OT5;		/* Push-Pull */
   GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED5;	/* Low speed */
   GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD5;		/* No pullup/pulldown */
-  GPIOA->BSRR = GPIO_BSRR_BR5;			/* PMODE = 0 (PH/EN mode) */
+  GPIOA->BSRR = GPIO_BSRR_BS5;			/* PMODE = 1 (IN1/IN2 mode) */
 
-  /*=== PA6: PH (Direction / Phase) -> Output ===*/
+  /*=== PA6: PH / IN2 (TIM3_CH1) -> Alternate function AF1 ===*/
   GPIOA->MODER &= ~GPIO_MODER_MODE6;
-  GPIOA->MODER |= GPIO_MODER_MODE6_0;		/* Output mode */
+  GPIOA->MODER |= GPIO_MODER_MODE6_1;		/* Alternate Function mode */
+  GPIOA->AFR[0] &= ~(0xf << (6*4));
+  GPIOA->AFR[0] |= (1 << (6*4));		/* AF1: TIM3_CH1 */
   GPIOA->OTYPER &= ~GPIO_OTYPER_OT6;		/* Push-Pull */
   GPIOA->OSPEEDR &= ~GPIO_OSPEEDR_OSPEED6;	/* Low speed */
   GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD6;		/* No pullup/pulldown */
-  GPIOA->BSRR = GPIO_BSRR_BR6;			/* Initial direction: 0 */
 
-  /*=== PA7: EN (PWM via TIM3_CH2) -> Alternate function AF1 ===*/
+  /*=== PA7: EN / IN1 (TIM3_CH2) -> Alternate function AF1 ===*/
   GPIOA->MODER &= ~GPIO_MODER_MODE7;
   GPIOA->MODER |= GPIO_MODER_MODE7_1;		/* Alternate Function mode */
   GPIOA->AFR[0] &= ~(0xf << (7*4));
@@ -137,15 +138,18 @@ void tim3_init(uint16_t hz)
   GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD8;
   GPIOA->PUPDR |= GPIO_PUPDR_PUPD8_0;		/* Pull-up (01) */
 
-  /*=== TIM3 PWM on Channel 2 ===*/
+  /*=== TIM3 PWM on Channel 1 and Channel 2 ===*/
   TIM3->CR1 = 0;
   TIM3->CR2 = TIM_CR2_MMS_1;			/* Master mode: TRGO on Update Event (UEV) for ADC */
-  TIM3->CCER = TIM_CCER_CC2E;			/* Enable Channel 2 output */
-  TIM3->CCMR1 = (6 << TIM_CCMR1_OC2M_Pos)	/* PWM Mode 1 (output high if cnt < cmp) */
-              | TIM_CCMR1_OC2PE;		/* Preload enable for CCR2 */
+  TIM3->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E;	/* Enable Channel 1 and Channel 2 output */
+  TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos)	/* PWM Mode 1 for CH1 */
+              | TIM_CCMR1_OC1PE
+              | (6 << TIM_CCMR1_OC2M_Pos)	/* PWM Mode 1 for CH2 */
+              | TIM_CCMR1_OC2PE;		/* Preload enable for CCR1 & CCR2 */
   TIM3->PSC = prescaler - 1;
   TIM3->ARR = TIM3_ARR;
-  TIM3->CCR2 = 0;				/* Initial duty: 0 */
+  TIM3->CCR1 = 0;				/* Initial duty CH1: 0 */
+  TIM3->CCR2 = 0;				/* Initial duty CH2: 0 */
   TIM3->CR1 = TIM_CR1_ARPE			/* Auto-reload preload enable */
             | TIM_CR1_CEN;			/* Counter enable */
 }
@@ -154,20 +158,50 @@ void tim3_init(uint16_t hz)
   duty:
     0 .. (1<<TIM3_BIT_CNT)-1
 */
-void tim3_set_duty(uint16_t duty, uint16_t is_backward)
+volatile char motor_state_char = 'C';
+
+void drv8876_set_break(void)
+{
+  motor_state_char = 'B';
+  /* Break: IN1 = 1, IN2 = 1 (Both outputs forced active/high, OCxM = 5) */
+  TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos);
+  TIM3->CCR1 = 0;
+  TIM3->CCR2 = 0;
+}
+
+void drv8876_set_drive(uint16_t duty, uint8_t is_backward)
 {
   if ( duty > TIM3_ARR )
     duty = TIM3_ARR;
-  TIM3->CCR2 = duty;
 
   if ( is_backward )
   {
-    GPIOA->BSRR = GPIO_BSRR_BS6;		/* PH = 1 */
+    motor_state_char = 'R';
+    /* Reverse: IN1 (CH2, PA7) = PWM Mode 2 (7), IN2 (CH1, PA6) = High (1, Forced Active 5) */
+    TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (7 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+    TIM3->CCR1 = 0;
+    TIM3->CCR2 = duty;
   }
   else
   {
-    GPIOA->BSRR = GPIO_BSRR_BR6;		/* PH = 0 */
+    motor_state_char = 'F';
+    /* Forward: IN1 (CH2, PA7) = High (1, Forced Active 5), IN2 (CH1, PA6) = PWM Mode 2 (7) */
+    TIM3->CCMR1 = (7 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
+    TIM3->CCR1 = duty;
+    TIM3->CCR2 = 0;
   }
+}
+
+void drv8876_set_coast_probe(uint16_t probe_ticks)
+{
+  motor_state_char = 'C';
+  if ( probe_ticks > TIM3_ARR )
+    probe_ticks = TIM3_ARR;
+
+  /* Coast with Probe: IN1 (CH2) = PWM Mode 1 (6), IN2 (CH1) = PWM Mode 1 (6) */
+  TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+  TIM3->CCR1 = probe_ticks;
+  TIM3->CCR2 = probe_ticks;
 }
 
 
@@ -388,13 +422,15 @@ void drawDisplay(void)
   u8g2_SetFont(&u8g2, u8g2_font_6x12_tf);
   u8g2_ClearBuffer(&u8g2);
 
-  /* Line 1: PA0 (Varpot), Duty, System Clock */
+  /* Line 1: PA0 (Varpot), State (F/R/C), Duty, System Clock */
+  char state_str[2] = {motor_state_char, 0};
   u8g2_DrawStr(&u8g2, 0, 10, "P0:");
   u8g2_DrawStr(&u8g2, 18, 10, u8x8_u16toa(varpot, 4));
-  u8g2_DrawStr(&u8g2, 46, 10, "D:");
-  u8g2_DrawStr(&u8g2, 58, 10, u8x8_u16toa(tim3_duty, 4));
-  u8g2_DrawStr(&u8g2, 86, 10, u8x8_u8toa(SystemCoreClock/1000000, 2));
-  u8g2_DrawStr(&u8g2, 100, 10, "MHz");
+  u8g2_DrawStr(&u8g2, 44, 10, state_str);
+  u8g2_DrawStr(&u8g2, 54, 10, "D:");
+  u8g2_DrawStr(&u8g2, 66, 10, u8x8_u16toa(tim3_duty, 4));
+  u8g2_DrawStr(&u8g2, 94, 10, u8x8_u8toa(SystemCoreClock/1000000, 2));
+  u8g2_DrawStr(&u8g2, 108, 10, "M");
 
   /* Line 2: Supply voltage, Sample min and max */
   u8g2_DrawStr(&u8g2, 0, 20, "V:");
@@ -482,13 +518,9 @@ void set_duty_by_var_pot(void)
     uint32_t sleep_high = (ADC_MAX / 2) + (adc_sleep_range / 2);
     
     tim3_duty = 0;
-    uint16_t inv = 0;
-    uint8_t sleep = 0;
 
     if ( adc <= duty_low )
     {
-      inv = 1;
-      sleep = 0;
       if ( duty_low > 0 )
       {
         tim3_duty = ((uint32_t)(duty_low - adc) * TIM3_ARR) / duty_low;
@@ -497,29 +529,25 @@ void set_duty_by_var_pot(void)
       {
         tim3_duty = TIM3_ARR;
       }
+      drv8876_set_drive(tim3_duty, 1);
     }
     else if ( adc < sleep_low )
     {
-      inv = 0;
-      sleep = 0;
       tim3_duty = 0;
+      drv8876_set_break();
     }
     else if ( adc <= sleep_high )
     {
-      inv = 0;
-      sleep = 1; /* Sleep mode active */
       tim3_duty = 0;
+      drv8876_set_coast_probe(10); /* 10 ticks probe pulse at UEV, then Coast */
     }
     else if ( adc < duty_high )
     {
-      inv = 0;
-      sleep = 0;
       tim3_duty = 0;
+      drv8876_set_break();
     }
     else
     {
-      inv = 0;
-      sleep = 0;
       uint32_t span = ADC_MAX - duty_high;
       if ( span > 0 )
       {
@@ -529,18 +557,11 @@ void set_duty_by_var_pot(void)
       {
         tim3_duty = TIM3_ARR;
       }
+      drv8876_set_drive(tim3_duty, 0);
     }
 
-    if ( sleep )
-    {
-      GPIOA->BSRR = GPIO_BSRR_BR4; /* nSLEEP low (sleep mode) */
-    }
-    else
-    {
-      GPIOA->BSRR = GPIO_BSRR_BS4; /* nSLEEP high (wake driver) */
-    }
-      
-    tim3_set_duty(tim3_duty, inv);
+    /* nSLEEP (PA4) kept permanently High */
+    GPIOA->BSRR = GPIO_BSRR_BS4;
 }
 
 int main()
@@ -570,7 +591,7 @@ int main()
   refint = adc_get_value(13);
 
   adc_sequence_init();
-  tim3_init(150);
+  tim3_init(500);
 
 
   SWD_Enable();
