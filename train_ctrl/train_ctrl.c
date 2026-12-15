@@ -91,6 +91,8 @@ void drv8876_set_reverse(void);
 void drv8876_set_break(void);
 void drv8876_set_coast_transition_probe(uint16_t probe_ticks);
 void drv8876_set_coast_load_probe(uint16_t probe_ticks);
+void process_transition_probe(void);
+void process_load_probe(void);
 void SysTick_Handler(void);
 int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p);
 void copy_samples_to_display(void);
@@ -153,10 +155,6 @@ volatile char driver_mode_current_char = 'C';
 /* Written: set_duty_by_var_pot() | Read: DMA1_Channel1_IRQHandler() */
 volatile char driver_mode_requested_char = 'C';
 
-/* Motor state character displayed on OLED */
-/* Written: drv8876_set_*() | Read: drawDisplay() */
-volatile char motor_state_char = 'C';
-
 /* Current PWM duty cycle setpoint */
 /* Written: set_duty_by_var_pot() | Read: (none, tracking) */
 volatile uint16_t current_duty = 0;
@@ -170,23 +168,23 @@ volatile uint16_t current_probe_ticks = 25;
 volatile uint16_t tim3_duty = 0;
 
 /* Transition detection flags */
-/* Written: DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
+/* Written: process_transition_probe() | Read: drawDisplay() */
 volatile uint8_t is_transition_last_cycle = 0;
 
 /* Sticky transition seen flag */
-/* Written: drv8876_set_*(), DMA1_Channel1_IRQHandler() | Read: DMA1_Channel1_IRQHandler(), drawDisplay() */
+/* Written: drv8876_set_*(), process_transition_probe() | Read: DMA1_Channel1_IRQHandler(), drawDisplay() */
 volatile uint8_t is_transition_seen = 0;
 
 /* Load detection flags */
-/* Written: DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
+/* Written: process_load_probe() | Read: drawDisplay() */
 volatile uint8_t is_load_last_cycle = 0;
 
 /* Sticky load seen flag */
-/* Written: drv8876_set_*(), DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
+/* Written: drv8876_set_*(), process_load_probe() | Read: drawDisplay() */
 volatile uint8_t is_load_seen = 0;
 
 /* DRV8876 fault detection flag */
-/* Written: EXTI4_15_IRQHandler(), DMA1_Channel1_IRQHandler() | Read: DMA1_Channel1_IRQHandler() */
+/* Written: EXTI4_15_IRQHandler(), process_transition_probe() | Read: process_transition_probe() */
 volatile uint8_t is_fault = 0;
 
 /* Coast probe state machine state */
@@ -198,7 +196,7 @@ volatile uint8_t probe_state = PROBE_STATE_TRANSITION;
 volatile uint32_t dma_irq_cnt = 0;
 
 /* Raw ADC sample array for current sense (PA3) */
-/* Written: DMA1 Channel 1 (Hardware DMA) | Read: copy_samples_to_display(), DMA1_Channel1_IRQHandler() */
+/* Written: DMA1 Channel 1 (Hardware DMA) | Read: copy_samples_to_display(), process_transition_probe(), process_load_probe() */
 volatile uint16_t adc_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
 
 /* Copied sample array for display waveform rendering */
@@ -328,7 +326,6 @@ void __attribute__ ((interrupt, used)) EXTI4_15_IRQHandler(void)
 void drv8876_set_forward(void)
 {
   driver_mode_current_char = 'F';
-  motor_state_char = 'F';
   is_transition_seen = 0;
   is_load_seen = 0;
   uint16_t duty = tim3_duty;
@@ -343,7 +340,6 @@ void drv8876_set_forward(void)
 void drv8876_set_reverse(void)
 {
   driver_mode_current_char = 'R';
-  motor_state_char = 'R';
   is_transition_seen = 0;
   is_load_seen = 0;
   uint16_t duty = tim3_duty;
@@ -358,7 +354,6 @@ void drv8876_set_reverse(void)
 void drv8876_set_break(void)
 {
   driver_mode_current_char = 'B';
-  motor_state_char = 'B';
   is_transition_seen = 0;
   is_load_seen = 0;
   /* Break: IN1 = 1, IN2 = 1 (Both outputs forced active/high, OCxM = 5) */
@@ -370,7 +365,6 @@ void drv8876_set_break(void)
 void drv8876_set_coast_transition_probe(uint16_t probe_ticks)
 {
   driver_mode_current_char = 'C';
-  motor_state_char = 'C';
   probe_state = PROBE_STATE_TRANSITION;
   if ( probe_ticks > TIM3_ARR )
     probe_ticks = TIM3_ARR;
@@ -385,7 +379,6 @@ void drv8876_set_coast_transition_probe(uint16_t probe_ticks)
 void drv8876_set_coast_load_probe(uint16_t probe_ticks)
 {
   driver_mode_current_char = 'C';
-  motor_state_char = 'C';
   probe_state = PROBE_STATE_LOAD;
   if ( probe_ticks > TIM3_ARR )
     probe_ticks = TIM3_ARR;
@@ -395,6 +388,65 @@ void drv8876_set_coast_load_probe(uint16_t probe_ticks)
   TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
   TIM3->CCR1 = 0;
   TIM3->CCR2 = probe_ticks;
+}
+
+/*
+  Process transition probe analysis during coast mode.
+  Iterates through adc_sample_array to check if any sample exceeds TRANSITION_THRESHOLD.
+  Also incorporates fault detection status from EXTI.
+
+  Side Effects:
+    - Clears global `is_fault` flag (sets to 0).
+    - Updates global `is_transition_last_cycle`.
+    - Sets sticky global `is_transition_seen` flag if transition detected.
+*/
+void process_transition_probe(void)
+{
+  uint8_t sample_exceeded_threshold = 0;
+  for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+  {
+    if ( adc_sample_array[i] > TRANSITION_THRESHOLD )
+    {
+      sample_exceeded_threshold = 1;
+      break;
+    }
+  }
+
+  uint8_t fault_detected = is_fault;
+  is_fault = 0; /* clear is_fault right after checking */
+
+  is_transition_last_cycle = (sample_exceeded_threshold || fault_detected) ? 1 : 0;
+  if ( is_transition_last_cycle )
+  {
+    is_transition_seen = 1; /* sticky flag */
+  }
+}
+
+/*
+  Process load probe analysis during coast mode.
+  Iterates through adc_sample_array to check if any sample exceeds LOAD_THRESHOLD.
+
+  Side Effects:
+    - Updates global `is_load_last_cycle`.
+    - Sets sticky global `is_load_seen` flag if load exceeded.
+*/
+void process_load_probe(void)
+{
+  uint8_t load_exceeded = 0;
+  for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+  {
+    if ( adc_sample_array[i] > LOAD_THRESHOLD )
+    {
+      load_exceeded = 1;
+      break;
+    }
+  }
+
+  is_load_last_cycle = load_exceeded ? 1 : 0;
+  if ( is_load_last_cycle )
+  {
+    is_load_seen = 1; /* sticky flag */
+  }
 }
 
 void __attribute__ ((interrupt, used)) SysTick_Handler(void)
@@ -645,47 +697,13 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   {
     copy_samples_to_display();
     
-    if ( driver_mode_current_char == 'C' )
+    if ( driver_mode_current_char == 'C' && probe_state == PROBE_STATE_TRANSITION )
     {
-      if ( probe_state == PROBE_STATE_TRANSITION )
-      {
-        uint8_t sample_exceeded_threshold = 0;
-        for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
-        {
-          if ( adc_sample_array[i] > TRANSITION_THRESHOLD )
-          {
-            sample_exceeded_threshold = 1;
-            break;
-          }
-        }
-
-        uint8_t fault_detected = is_fault;
-        is_fault = 0; /* clear is_fault right after checking */
-
-        is_transition_last_cycle = (sample_exceeded_threshold || fault_detected) ? 1 : 0;
-        if ( is_transition_last_cycle )
-        {
-          is_transition_seen = 1; /* sticky flag */
-        }
-      }
-      else
-      {
-        uint8_t load_exceeded = 0;
-        for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
-        {
-          if ( adc_sample_array[i] > LOAD_THRESHOLD )
-          {
-            load_exceeded = 1;
-            break;
-          }
-        }
-
-        is_load_last_cycle = load_exceeded ? 1 : 0;
-        if ( is_load_last_cycle )
-        {
-          is_load_seen = 1; /* sticky flag */
-        }
-      }
+      process_transition_probe();
+    }
+    else if ( driver_mode_current_char == 'F' || driver_mode_current_char == 'R' || driver_mode_current_char == 'C' )
+    {
+      process_load_probe();
     }
 
     adc_start_slow_sequence();
@@ -776,7 +794,7 @@ void drawDisplay(void)
   u8g2_ClearBuffer(&u8g2);
 
   /* Line 1: PA0 (Varpot), State (F/R/C), Duty, simplified tTlL flags */
-  char state_str[2] = {motor_state_char, 0};
+  char state_str[2] = {driver_mode_current_char, 0};
   char flags_str[5] = {
     is_transition_last_cycle ? 't' : ' ',
     is_transition_seen ? 'T' : ' ',
