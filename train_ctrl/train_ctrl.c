@@ -79,6 +79,44 @@
 
 
 /* ========================================================================= */
+/* macro definitions (#define & enums)                                       */
+/* ========================================================================= */
+
+#define TIM3_BIT_CNT 11
+#define TIM3_ARR ((1<<(TIM3_BIT_CNT))-1)
+
+#define PROBE_STATE_TRANSITION 0
+#define PROBE_STATE_LOAD 1
+#define TRANSITION_THRESHOLD 410
+#define LOAD_THRESHOLD 410
+
+#define ADC_SAMPLE_CNT 128
+#define LOW_PASS_BITS 8
+
+#define GRAPH_Y_TOP 34
+#define GRAPH_Y_BOTTOM 63
+#define GRAPH_HEIGHT (GRAPH_Y_BOTTOM - GRAPH_Y_TOP)
+
+#define ADC_BIT_CNT 12
+#define ADC_MAX ((1<<ADC_BIT_CNT)-1)
+#define VAR_POT_ZERO_RANGE 10
+
+/* Track Section State Machine States */
+typedef enum {
+  SECTION_STATE_EMPTY = 0,
+  SECTION_STATE_TRANSITION_WAIT,
+  SECTION_STATE_TRANSITION_DEBOUNCE,
+  SECTION_STATE_PREPARE_DRIVE,
+  SECTION_STATE_DRIVE,
+  SECTION_STATE_DRIVE_DEBOUNCE,
+  SECTION_STATE_PREPARE_EMPTY
+} section_state_t;
+
+#define SECTION_TDT 4  /* Transition debounce time (TIM3 cycles) */
+#define SECTION_LDT 4  /* Load removed debounce time (TIM3 cycles) */
+
+
+/* ========================================================================= */
 /* forward declarations                                                      */
 /* ========================================================================= */
 
@@ -89,6 +127,7 @@ void local_adc_init(void);
 void adc_sequence_init(void);
 void initDisplay(void);
 void SWD_Enable(void);
+void section_state_machine_init(void);
 
 uint16_t local_adc_get_value(uint8_t ch);
 void set_duty_by_var_pot(void);
@@ -104,6 +143,7 @@ void drv8876_set_coast_transition_probe(uint16_t probe_ticks);
 void drv8876_set_coast_load_probe(uint16_t probe_ticks);
 void process_transition_probe(void);
 void process_load_probe(void);
+void process_section_state_machine(void);
 void process_mode_update(void);
 
 void SysTick_Handler(void);
@@ -111,34 +151,10 @@ void EXTI4_15_IRQHandler(void);
 void DMA1_Channel1_IRQHandler(void);
 
 const char *U32ToHex(uint32_t value);
+const char *get_section_state_name(section_state_t state);
 void drawDisplay(void);
 
 int main(void);
-
-
-/* ========================================================================= */
-/* macro definitions (#define)                                               */
-/* ========================================================================= */
-
-#define TIM3_BIT_CNT 11
-#define TIM3_ARR ((1<<(TIM3_BIT_CNT))-1)
-
-#define PROBE_STATE_TRANSITION 0
-#define PROBE_STATE_LOAD 1
-#define TRANSITION_THRESHOLD 410
-#define LOAD_THRESHOLD 410
-
-#define ADC_SAMPLE_CNT 128
-#define LOW_PASS_BITS 8
-
-#define GRAPH_Y_TOP 24
-#define GRAPH_Y_BOTTOM 63
-#define GRAPH_HEIGHT (GRAPH_Y_BOTTOM - GRAPH_Y_TOP)
-
-#define ADC_BIT_CNT 12
-#define ADC_MAX ((1<<ADC_BIT_CNT)-1)
-#define VAR_POT_ZERO_RANGE 10
-#define VAR_POT_SLEEP_RANGE 6
 
 
 /* ========================================================================= */
@@ -154,11 +170,11 @@ u8g2_t u8g2;
 volatile unsigned long SysTickCount = 0;
 
 /* Current active driver mode character ('F', 'R', 'B', 'C') */
-/* Written: drv8876_set_*() | Read: DMA1_Channel1_IRQHandler() */
+/* Written: drv8876_set_*() | Read: DMA1_Channel1_IRQHandler(), drawDisplay() */
 volatile char driver_mode_current_char = 'C';
 
-/* Requested driver mode character from potentiometer */
-/* Written: set_duty_by_var_pot() | Read: DMA1_Channel1_IRQHandler() */
+/* Requested driver mode character */
+/* Written: process_section_state_machine() | Read: process_mode_update() */
 volatile char driver_mode_requested_char = 'C';
 
 /* Current PWM duty cycle setpoint */
@@ -166,27 +182,27 @@ volatile char driver_mode_requested_char = 'C';
 volatile uint16_t current_duty = 0;
 
 /* Current probe ticks for coast probing */
-/* Written: set_duty_by_var_pot(), drv8876_set_coast_*() | Read: DMA1_Channel1_IRQHandler() */
+/* Written: drv8876_set_coast_*() | Read: process_mode_update() */
 volatile uint16_t current_probe_ticks = 25;
 
 /* Calculated TIM3 duty cycle */
-/* Written: set_duty_by_var_pot() | Read: drv8876_set_forward(), drv8876_set_reverse(), DMA1_Channel1_IRQHandler(), drawDisplay() */
+/* Written: set_duty_by_var_pot() | Read: drv8876_set_forward(), drv8876_set_reverse(), process_mode_update(), drawDisplay() */
 volatile uint16_t tim3_duty = 0;
 
 /* Transition detection flags */
 /* Written: process_transition_probe() | Read: drawDisplay() */
 volatile uint8_t is_transition_last_cycle = 0;
 
-/* Sticky transition seen flag */
-/* Written: drv8876_set_*(), process_transition_probe() | Read: DMA1_Channel1_IRQHandler(), drawDisplay() */
+/* Transition seen flag (T) */
+/* Written: drv8876_set_*(), process_transition_probe(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
 volatile uint8_t is_transition_seen = 0;
 
 /* Load detection flags */
 /* Written: process_load_probe() | Read: drawDisplay() */
 volatile uint8_t is_load_last_cycle = 0;
 
-/* Sticky load seen flag */
-/* Written: drv8876_set_*(), process_load_probe() | Read: drawDisplay() */
+/* Load seen flag (L) */
+/* Written: drv8876_set_*(), process_load_probe(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
 volatile uint8_t is_load_seen = 0;
 
 /* DRV8876 fault detection flag */
@@ -194,8 +210,16 @@ volatile uint8_t is_load_seen = 0;
 volatile uint8_t is_fault = 0;
 
 /* Coast probe state machine state */
-/* Written: drv8876_set_coast_*() | Read: DMA1_Channel1_IRQHandler() */
+/* Written: drv8876_set_coast_*() | Read: process_mode_update(), DMA1_Channel1_IRQHandler() */
 volatile uint8_t probe_state = PROBE_STATE_TRANSITION;
+
+/* Track Section State Machine state */
+/* Written: section_state_machine_init(), process_section_state_machine() | Read: process_section_state_machine(), process_mode_update(), drawDisplay() */
+volatile section_state_t section_state = SECTION_STATE_EMPTY;
+
+/* Track Section State Machine debounce counter (D) */
+/* Written: section_state_machine_init(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
+volatile uint16_t section_debounce_cnt = 0;
 
 /* DMA transfer interrupt counter */
 /* Written: DMA1_Channel1_IRQHandler() | Read: (none, debug) */
@@ -425,6 +449,12 @@ void SWD_Enable(void)
   GPIOA->PUPDR |=  ((1UL << 26) | (2UL << 28));
 }
 
+void section_state_machine_init(void)
+{
+  section_state = SECTION_STATE_EMPTY;
+  section_debounce_cnt = 0;
+}
+
 
 /* ========================================================================= */
 /* hardware related utility functions                                        */
@@ -473,13 +503,9 @@ void set_duty_by_var_pot(void)
 {
     uint16_t adc = varpot;
     uint32_t adc_zero_range = (ADC_MAX * VAR_POT_ZERO_RANGE) / 100;
-    uint32_t adc_sleep_range = (ADC_MAX * VAR_POT_SLEEP_RANGE) / 100;
     
     uint32_t duty_low = (ADC_MAX / 2) - (adc_zero_range / 2);
     uint32_t duty_high = (ADC_MAX / 2) + (adc_zero_range / 2);
-
-    uint32_t sleep_low = (ADC_MAX / 2) - (adc_sleep_range / 2);
-    uint32_t sleep_high = (ADC_MAX / 2) + (adc_sleep_range / 2);
     
     tim3_duty = 0;
 
@@ -493,24 +519,10 @@ void set_duty_by_var_pot(void)
       {
         tim3_duty = TIM3_ARR;
       }
-      current_duty = tim3_duty;
-      driver_mode_requested_char = 'R';
-    }
-    else if ( adc < sleep_low )
-    {
-      tim3_duty = 0;
-      driver_mode_requested_char = 'B';
-    }
-    else if ( adc <= sleep_high )
-    {
-      tim3_duty = 0;
-      current_probe_ticks = 25;
-      driver_mode_requested_char = 'C';
     }
     else if ( adc < duty_high )
     {
       tim3_duty = 0;
-      driver_mode_requested_char = 'B';
     }
     else
     {
@@ -523,9 +535,8 @@ void set_duty_by_var_pot(void)
       {
         tim3_duty = TIM3_ARR;
       }
-      current_duty = tim3_duty;
-      driver_mode_requested_char = 'F';
     }
+    current_duty = tim3_duty;
 }
 
 
@@ -652,8 +663,6 @@ void adc_start_slow_sequence(void)
 void drv8876_set_forward(void)
 {
   driver_mode_current_char = 'F';
-  is_transition_seen = 0;
-  is_load_seen = 0;
   uint16_t duty = tim3_duty;
   if ( duty > TIM3_ARR )
     duty = TIM3_ARR;
@@ -666,8 +675,6 @@ void drv8876_set_forward(void)
 void drv8876_set_reverse(void)
 {
   driver_mode_current_char = 'R';
-  is_transition_seen = 0;
-  is_load_seen = 0;
   uint16_t duty = tim3_duty;
   if ( duty > TIM3_ARR )
     duty = TIM3_ARR;
@@ -680,8 +687,6 @@ void drv8876_set_reverse(void)
 void drv8876_set_break(void)
 {
   driver_mode_current_char = 'B';
-  is_transition_seen = 0;
-  is_load_seen = 0;
   /* Break: IN1 = 1, IN2 = 1 (Both outputs forced active/high, OCxM = 5) */
   TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos);
   TIM3->CCR1 = 0;
@@ -724,7 +729,7 @@ void drv8876_set_coast_load_probe(uint16_t probe_ticks)
   Side Effects:
     - Clears global `is_fault` flag (sets to 0).
     - Updates global `is_transition_last_cycle`.
-    - Sets sticky global `is_transition_seen` flag if transition detected.
+    - Updates global `is_transition_seen` flag.
 */
 void process_transition_probe(void)
 {
@@ -742,19 +747,16 @@ void process_transition_probe(void)
   is_fault = 0; /* clear is_fault right after checking */
 
   is_transition_last_cycle = (sample_exceeded_threshold || fault_detected) ? 1 : 0;
-  if ( is_transition_last_cycle )
-  {
-    is_transition_seen = 1; /* sticky flag */
-  }
+  is_transition_seen = is_transition_last_cycle;
 }
 
 /*
-  Process load probe analysis during coast mode.
+  Process load probe analysis.
   Iterates through adc_sample_array to check if any sample exceeds LOAD_THRESHOLD.
 
   Side Effects:
     - Updates global `is_load_last_cycle`.
-    - Sets sticky global `is_load_seen` flag if load exceeded.
+    - Updates global `is_load_seen` flag.
 */
 void process_load_probe(void)
 {
@@ -769,9 +771,121 @@ void process_load_probe(void)
   }
 
   is_load_last_cycle = load_exceeded ? 1 : 0;
-  if ( is_load_last_cycle )
+  is_load_seen = is_load_last_cycle;
+}
+
+/*
+  Track Section State Machine next state calculation per README.md specification.
+  Evaluates transition detection (T = is_transition_seen), load detection (L = is_load_seen),
+  and debounce counter (D = section_debounce_cnt).
+  Sets driver_mode_requested_char accordingly.
+*/
+void process_section_state_machine(void)
+{
+  uint8_t t = is_transition_seen;
+  uint8_t l = is_load_seen;
+
+  switch ( section_state )
   {
-    is_load_seen = 1; /* sticky flag */
+    case SECTION_STATE_EMPTY:
+      if ( t == 1 )
+      {
+        section_state = SECTION_STATE_TRANSITION_WAIT;
+      }
+      else if ( l == 1 && t == 0 )
+      {
+        section_state = SECTION_STATE_PREPARE_DRIVE;
+      }
+      break;
+
+    case SECTION_STATE_TRANSITION_WAIT:
+      if ( t == 0 )
+      {
+        section_debounce_cnt = SECTION_TDT;
+        section_state = SECTION_STATE_TRANSITION_DEBOUNCE;
+      }
+      break;
+
+    case SECTION_STATE_TRANSITION_DEBOUNCE:
+      if ( t == 1 )
+      {
+        section_state = SECTION_STATE_TRANSITION_WAIT;
+      }
+      else if ( t == 0 )
+      {
+        if ( section_debounce_cnt > 0 )
+        {
+          section_debounce_cnt--;
+        }
+        if ( section_debounce_cnt == 0 )
+        {
+          section_state = SECTION_STATE_PREPARE_DRIVE;
+        }
+      }
+      break;
+
+    case SECTION_STATE_PREPARE_DRIVE:
+      is_transition_seen = 0;
+      section_state = SECTION_STATE_DRIVE;
+      break;
+
+    case SECTION_STATE_DRIVE:
+      if ( l == 0 )
+      {
+        section_debounce_cnt = SECTION_LDT;
+        section_state = SECTION_STATE_DRIVE_DEBOUNCE;
+      }
+      break;
+
+    case SECTION_STATE_DRIVE_DEBOUNCE:
+      if ( l == 1 )
+      {
+        section_state = SECTION_STATE_DRIVE;
+      }
+      else if ( l == 0 )
+      {
+        if ( section_debounce_cnt > 0 )
+        {
+          section_debounce_cnt--;
+        }
+        if ( section_debounce_cnt == 0 )
+        {
+          section_state = SECTION_STATE_PREPARE_EMPTY;
+        }
+      }
+      break;
+
+    case SECTION_STATE_PREPARE_EMPTY:
+      is_transition_seen = 0;
+      is_load_seen = 0;
+      section_state = SECTION_STATE_EMPTY;
+      break;
+
+    default:
+      section_state = SECTION_STATE_EMPTY;
+      section_debounce_cnt = 0;
+      break;
+  }
+
+  /* Translate section state to requested TIM3 driver mode */
+  switch ( section_state )
+  {
+    case SECTION_STATE_EMPTY:
+    case SECTION_STATE_PREPARE_EMPTY:
+      driver_mode_requested_char = 'C';
+      break;
+
+    case SECTION_STATE_TRANSITION_WAIT:
+    case SECTION_STATE_TRANSITION_DEBOUNCE:
+      driver_mode_requested_char = 'C';
+      break;
+
+    case SECTION_STATE_PREPARE_DRIVE:
+    case SECTION_STATE_DRIVE:
+    case SECTION_STATE_DRIVE_DEBOUNCE:
+      /* In step 1: forward drive only, duty cycle forwarded from potentiometer */
+      driver_mode_requested_char = 'F';
+      break;
   }
 }
 
@@ -802,7 +916,14 @@ void process_mode_update(void)
     }
     else if ( driver_mode_requested_char == 'C' )
     {
-      drv8876_set_coast_transition_probe(current_probe_ticks);
+      if ( section_state == SECTION_STATE_TRANSITION_WAIT || section_state == SECTION_STATE_TRANSITION_DEBOUNCE )
+      {
+        drv8876_set_coast_transition_probe(current_probe_ticks);
+      }
+      else
+      {
+        drv8876_set_coast_transition_probe(current_probe_ticks);
+      }
     }
   }
   else
@@ -821,8 +942,8 @@ void process_mode_update(void)
     }
     else if ( driver_mode_current_char == 'C' )
     {
-      /* Already in Coast mode: process probe state machine alternation */
-      if ( is_transition_seen )
+      /* Already in Coast mode: process probe state machine alternation or forced transition probe */
+      if ( section_state == SECTION_STATE_TRANSITION_WAIT || section_state == SECTION_STATE_TRANSITION_DEBOUNCE )
       {
         drv8876_set_coast_transition_probe(current_probe_ticks);
       }
@@ -880,6 +1001,7 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
     varpot = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 11);
     refint = adc_slow_values[1];
 
+    process_section_state_machine();
     process_mode_update();
 
     adc_prepare_sample_sequence();
@@ -903,6 +1025,21 @@ const char *U32ToHex(uint32_t value)
 
     buffer[8] = 0;
     return buffer;
+}
+
+const char *get_section_state_name(section_state_t state)
+{
+  switch ( state )
+  {
+    case SECTION_STATE_EMPTY: return "EMPTY";
+    case SECTION_STATE_TRANSITION_WAIT: return "TR_WAIT";
+    case SECTION_STATE_TRANSITION_DEBOUNCE: return "TR_DBNC";
+    case SECTION_STATE_PREPARE_DRIVE: return "PREP_DRV";
+    case SECTION_STATE_DRIVE: return "DRIVE";
+    case SECTION_STATE_DRIVE_DEBOUNCE: return "DR_DBNC";
+    case SECTION_STATE_PREPARE_EMPTY: return "PREP_EMP";
+    default: return "UNKNOWN";
+  }
 }
 
 void drawDisplay(void)
@@ -936,10 +1073,16 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 86, 20, "M:");
   u8g2_DrawStr(&u8g2, 98, 20, u8x8_u16toa(sample_max, 4));
 
-  /* Separator line between status text and waveform graph */
-  u8g2_DrawHLine(&u8g2, 0, 22, 128);
+  /* Line 3: Track Section State Machine state and debounce counter */
+  u8g2_DrawStr(&u8g2, 0, 30, "S:");
+  u8g2_DrawStr(&u8g2, 14, 30, get_section_state_name(section_state));
+  u8g2_DrawStr(&u8g2, 80, 30, "D:");
+  u8g2_DrawStr(&u8g2, 94, 30, u8x8_u16toa(section_debounce_cnt, 2));
 
-  /* Waveform graph: auto-scaled to sample_min..sample_max over y = 24..63 */
+  /* Separator line between status text and waveform graph */
+  u8g2_DrawHLine(&u8g2, 0, 32, 128);
+
+  /* Waveform graph: auto-scaled to sample_min..sample_max over y = 34..63 */
   uint16_t min_v = sample_min;
   uint16_t max_v = sample_max;
   uint32_t diff = max_v - min_v;
@@ -986,6 +1129,7 @@ int main(void)
   
   local_adc_init();
   initDisplay();
+  section_state_machine_init();
 
   /* Initial read so varpot and refint have valid values before first TIM3 period */
   varpot = local_adc_get_value(0);
