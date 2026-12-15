@@ -1,6 +1,6 @@
 /* 
 
-  U8g2 test with the STM32G031
+  Analog Train Controller with the STM32G031
 
   Copyright (c) 2021, olikraus@gmail.com
   All rights reserved.
@@ -66,27 +66,173 @@
 
 */
 
+
+/* ========================================================================= */
+/* include                                                                   */
+/* ========================================================================= */
+
 #include "stm32g0xx.h"
 #include "delay.h"
 #include "sys_util.h"
 #include "adc.h"
 #include "u8g2.h"
 
+
+/* ========================================================================= */
+/* forward declarations                                                      */
+/* ========================================================================= */
+
 uint8_t u8x8_gpio_and_delay_stm32g0(u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, void *arg_ptr);
+void tim3_init(uint16_t hz);
+void fault_exti_init(void);
+void EXTI4_15_IRQHandler(void);
+void drv8876_set_forward(void);
+void drv8876_set_reverse(void);
+void drv8876_set_break(void);
+void drv8876_set_coast_transition_probe(uint16_t probe_ticks);
+void drv8876_set_coast_load_probe(uint16_t probe_ticks);
+void SysTick_Handler(void);
+int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p);
+void copy_samples_to_display(void);
+void local_adc_init(void);
+uint16_t local_adc_get_value(uint8_t ch);
+void adc_prepare_sample_sequence(void);
+void adc_start_slow_sequence(void);
+void adc_sequence_init(void);
+void DMA1_Channel1_IRQHandler(void);
+const char *U32ToHex(uint32_t value);
+void drawDisplay(void);
+void initDisplay(void);
+void SWD_Enable(void);
+void set_duty_by_var_pot(void);
+int main(void);
 
-/*===========================================*/
 
-/*
-  TIM3: PWM generation for DRV8876 (IN1/IN2 mode)
-  - EN / IN1: PA7 (TIM3_CH2, PWM speed / control)
-  - PH / IN2: PA6 (TIM3_CH1, Direction / control)
-  - SEP:      PA4 (nSLEEP GPIO output, High to wake driver)
-  - POE:      PA5 (PMODE GPIO output, High to select IN1/IN2 mode)
-  - FUT:      PA8 (nFAULT GPIO input with pull-up)
-*/
+/* ========================================================================= */
+/* macro definitions (#define)                                               */
+/* ========================================================================= */
 
 #define TIM3_BIT_CNT 11
 #define TIM3_ARR ((1<<(TIM3_BIT_CNT))-1)
+
+#define PROBE_STATE_TRANSITION 0
+#define PROBE_STATE_LOAD 1
+#define TRANSITION_THRESHOLD 410
+#define LOAD_THRESHOLD 410
+
+#define ADC_SAMPLE_CNT 128
+#define LOW_PASS_BITS 8
+
+#define GRAPH_Y_TOP 24
+#define GRAPH_Y_BOTTOM 63
+#define GRAPH_HEIGHT (GRAPH_Y_BOTTOM - GRAPH_Y_TOP)
+
+#define ADC_BIT_CNT 12
+#define ADC_MAX ((1<<ADC_BIT_CNT)-1)
+#define VAR_POT_ZERO_RANGE 10
+#define VAR_POT_SLEEP_RANGE 6
+
+
+/* ========================================================================= */
+/* global variables                                                          */
+/* ========================================================================= */
+
+/* U8g2 display graphics context */
+/* Written: initDisplay(), drawDisplay() | Read: drawDisplay() */
+u8g2_t u8g2;
+
+/* SysTick interrupt tick counter */
+/* Written: SysTick_Handler() | Read: (none, tracking/debug) */
+volatile unsigned long SysTickCount = 0;
+
+/* Current active driver mode character ('F', 'R', 'B', 'C') */
+/* Written: drv8876_set_*() | Read: DMA1_Channel1_IRQHandler() */
+volatile char driver_mode_current_char = 'C';
+
+/* Requested driver mode character from potentiometer */
+/* Written: set_duty_by_var_pot() | Read: DMA1_Channel1_IRQHandler() */
+volatile char driver_mode_requested_char = 'C';
+
+/* Motor state character displayed on OLED */
+/* Written: drv8876_set_*() | Read: drawDisplay() */
+volatile char motor_state_char = 'C';
+
+/* Current PWM duty cycle setpoint */
+/* Written: set_duty_by_var_pot() | Read: (none, tracking) */
+volatile uint16_t current_duty = 0;
+
+/* Current probe ticks for coast probing */
+/* Written: set_duty_by_var_pot(), drv8876_set_coast_*() | Read: DMA1_Channel1_IRQHandler() */
+volatile uint16_t current_probe_ticks = 25;
+
+/* Calculated TIM3 duty cycle */
+/* Written: set_duty_by_var_pot() | Read: drv8876_set_forward(), drv8876_set_reverse(), DMA1_Channel1_IRQHandler(), drawDisplay() */
+volatile uint16_t tim3_duty = 0;
+
+/* Transition detection flags */
+/* Written: DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
+volatile uint8_t is_transition_last_cycle = 0;
+
+/* Sticky transition seen flag */
+/* Written: drv8876_set_*(), DMA1_Channel1_IRQHandler() | Read: DMA1_Channel1_IRQHandler(), drawDisplay() */
+volatile uint8_t is_transition_seen = 0;
+
+/* Load detection flags */
+/* Written: DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
+volatile uint8_t is_load_last_cycle = 0;
+
+/* Sticky load seen flag */
+/* Written: drv8876_set_*(), DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
+volatile uint8_t is_load_seen = 0;
+
+/* DRV8876 fault detection flag */
+/* Written: EXTI4_15_IRQHandler(), DMA1_Channel1_IRQHandler() | Read: DMA1_Channel1_IRQHandler() */
+volatile uint8_t is_fault = 0;
+
+/* Coast probe state machine state */
+/* Written: drv8876_set_coast_*() | Read: DMA1_Channel1_IRQHandler() */
+volatile uint8_t probe_state = PROBE_STATE_TRANSITION;
+
+/* DMA transfer interrupt counter */
+/* Written: DMA1_Channel1_IRQHandler() | Read: (none, debug) */
+volatile uint32_t dma_irq_cnt = 0;
+
+/* Raw ADC sample array for current sense (PA3) */
+/* Written: DMA1 Channel 1 (Hardware DMA) | Read: copy_samples_to_display(), DMA1_Channel1_IRQHandler() */
+volatile uint16_t adc_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
+
+/* Copied sample array for display waveform rendering */
+/* Written: copy_samples_to_display() | Read: drawDisplay() */
+volatile uint16_t display_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
+
+/* Minimum sample value across current buffer */
+/* Written: copy_samples_to_display() | Read: drawDisplay() */
+volatile uint16_t sample_min = 0;
+
+/* Maximum sample value across current buffer */
+/* Written: copy_samples_to_display() | Read: drawDisplay() */
+volatile uint16_t sample_max = 0;
+
+/* Slow ADC conversion values array (Varpot PA0, VREFINT CH13) */
+/* Written: DMA1 Channel 1 (Hardware DMA) | Read: DMA1_Channel1_IRQHandler() */
+volatile uint16_t adc_slow_values[2] __attribute__ ((aligned (4)));
+
+/* Low-pass filter state for potentiometer */
+/* Written: low_pass() | Read: low_pass() */
+volatile int32_t varpot_lp_state = 0;
+
+/* Filtered potentiometer value (PA0) */
+/* Written: DMA1_Channel1_IRQHandler() | Read: set_duty_by_var_pot(), drawDisplay() */
+volatile uint16_t varpot = 0;
+
+/* Internal reference voltage value (VREFINT, CH13) */
+/* Written: DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
+volatile uint16_t refint = 0;
+
+
+/* ========================================================================= */
+/* code                                                                      */
+/* ========================================================================= */
 
 void tim3_init(uint16_t hz)
 {
@@ -153,30 +299,6 @@ void tim3_init(uint16_t hz)
   TIM3->CR1 = TIM_CR1_ARPE			/* Auto-reload preload enable */
             | TIM_CR1_CEN;			/* Counter enable */
 }
-
-/*
-  duty:
-    0 .. (1<<TIM3_BIT_CNT)-1
-*/
-volatile char driver_mode_current_char = 'C';
-volatile char driver_mode_requested_char = 'C';
-volatile char motor_state_char = 'C';
-volatile uint16_t current_duty = 0;
-volatile uint16_t current_probe_ticks = 25;
-volatile uint16_t tim3_duty = 0;
-
-volatile uint8_t is_transition_last_cycle = 0;
-volatile uint8_t is_transition_seen = 0;
-volatile uint8_t is_load_last_cycle = 0;
-volatile uint8_t is_load_seen = 0;
-volatile uint8_t is_fault = 0;
-
-#define PROBE_STATE_TRANSITION 0
-#define PROBE_STATE_LOAD 1
-#define TRANSITION_THRESHOLD 410
-#define LOAD_THRESHOLD 410
-
-volatile uint8_t probe_state = PROBE_STATE_TRANSITION;
 
 void fault_exti_init(void)
 {
@@ -275,27 +397,10 @@ void drv8876_set_coast_load_probe(uint16_t probe_ticks)
   TIM3->CCR2 = probe_ticks;
 }
 
-
-/*===========================================*/
-
-u8g2_t u8g2;
-volatile unsigned long SysTickCount = 0;
-
-
 void __attribute__ ((interrupt, used)) SysTick_Handler(void)
 {
   SysTickCount++;  
 }
-
-#define ADC_SAMPLE_CNT 128
-
-volatile uint32_t dma_irq_cnt = 0;
-volatile uint16_t adc_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
-volatile uint16_t display_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
-volatile uint16_t sample_min = 0;
-volatile uint16_t sample_max = 0;
-volatile uint16_t adc_slow_values[2] __attribute__ ((aligned (4)));
-#define LOW_PASS_BITS 8
 
 int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p)
 {
@@ -305,10 +410,6 @@ int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p)
   *a = n;
   return n;
 }
-
-volatile int32_t varpot_lp_state = 0;
-volatile uint16_t varpot = 0;   /* PA0, ADC_IN0 */
-volatile uint16_t refint = 0;   /* VREFINT, ch 13 (~1212 mV) */
 
 void copy_samples_to_display(void)
 {
@@ -419,7 +520,7 @@ uint16_t local_adc_get_value(uint8_t ch)
   
   ADC1->SMPR &= ~ADC_SMPR_SMP1;
   ADC1->SMPR &= ~ADC_SMPR_SMP2;
-  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;              // 39.5 ADC clock cycles
+  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;              /* 39.5 ADC clock cycles */
 
   /* DO CONVERSION */
   ADC1->CR |= ADC_CR_ADSTART;
@@ -479,10 +580,6 @@ void adc_prepare_sample_sequence(void)
   ADC1->CR |= ADC_CR_ADSTART;
 }
 
-/*
-  Start software-triggered DMA sequence to read PA0 (varpot) and CH13 (bandgap reference).
-  Non-blocking: starts ADC and exits; completion triggers DMA1_Channel1_IRQHandler.
-*/
 void adc_start_slow_sequence(void)
 {
   /* Stop continuous mode from previous phase if still active */
@@ -539,15 +636,6 @@ void adc_sequence_init(void)
   adc_prepare_sample_sequence();
 }
 
-/*
-  DMA1_Channel1_IRQHandler:
-  - If ADC1->CHSELR == (1<<3): Phase A (128 samples PA3) completed
-    -> copy samples to display buffer, compute min/max
-    -> start Phase B (PA0 & CH13) via DMA
-  - Else: Phase B completed
-    -> store varpot & refint
-    -> re-arm Phase A for next TIM3 UEV
-*/
 void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
 {
   DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1;  /* Clear DMA transfer complete flag */
@@ -666,7 +754,6 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   }
 }
 
-
 const char *U32ToHex(uint32_t value)
 {
     static char hex[] = "0123456789ABCDEF";
@@ -680,13 +767,6 @@ const char *U32ToHex(uint32_t value)
     buffer[8] = 0;
     return buffer;
 }
-
-uint32_t acr = 0;
-uint32_t test1 = 0;
-uint32_t test2 = 0;
-uint32_t before = 0;
-uint32_t after = 0;
-uint32_t debug_enabled = 0;
 
 void drawDisplay(void)
 {
@@ -723,10 +803,6 @@ void drawDisplay(void)
   u8g2_DrawHLine(&u8g2, 0, 22, 128);
 
   /* Waveform graph: auto-scaled to sample_min..sample_max over y = 24..63 */
-  #define GRAPH_Y_TOP 24
-  #define GRAPH_Y_BOTTOM 63
-  #define GRAPH_HEIGHT (GRAPH_Y_BOTTOM - GRAPH_Y_TOP)
-
   uint16_t min_v = sample_min;
   uint16_t max_v = sample_max;
   uint32_t diff = max_v - min_v;
@@ -758,31 +834,23 @@ void initDisplay(void)
   u8g2_SetPowerSave(&u8g2, 0);
 }
 
-
-
-/* probably not required, but just in case... */
 void SWD_Enable(void)
 {
   RCC->APBENR1 |= RCC_APBENR1_DBGEN;
   RCC->IOPENR |= RCC_IOPENR_GPIOAEN;
   FLASH->ACR |= FLASH_ACR_DBG_SWEN;
 
-  // PA13 und PA14: Alternate Function
+  /* PA13 und PA14: Alternate Function */
   GPIOA->MODER &= ~((3UL << 26) | (3UL << 28));
   GPIOA->MODER |=  ((2UL << 26) | (2UL << 28));
 
-  // Both Pins: AF0
+  /* Both Pins: AF0 */
   GPIOA->AFR[1] &= ~((15UL << 20) | (15UL << 24));
 
-  // PA13 Pull-up, PA14 Pull-down
+  /* PA13 Pull-up, PA14 Pull-down */
   GPIOA->PUPDR &= ~((3UL << 26) | (3UL << 28));
   GPIOA->PUPDR |=  ((1UL << 26) | (2UL << 28));
 }
-
-#define ADC_BIT_CNT 12
-#define ADC_MAX ((1<<ADC_BIT_CNT)-1)
-#define VAR_POT_ZERO_RANGE 10
-#define VAR_POT_SLEEP_RANGE 6
 
 void set_duty_by_var_pot(void)
 {
@@ -841,27 +909,21 @@ void set_duty_by_var_pot(void)
       current_duty = tim3_duty;
       driver_mode_requested_char = 'F';
     }
-
-    /* nSLEEP (PA4) kept permanently High */
-    GPIOA->BSRR = GPIO_BSRR_BS4;
 }
 
-int main()
+int main(void)
 {
-  
   RCC->IOPENR |= RCC_IOPENR_GPIOAEN;		/* Enable clock for GPIO Port A */
   __NOP();
   __NOP();
 
-  
   set_64mhz_sysclk(); 
-  //restore_swd_pa13_pa14();
   
   /*=== PA3: Analog Input (ADC1_IN3) ===*/
   GPIOA->MODER |= GPIO_MODER_MODE3;		/* Analog mode for PA3 (ADC1_IN3) */
   GPIOA->PUPDR &= ~GPIO_PUPDR_PUPD3;		/* No pullup/pulldown */
   
-  SysTick->LOAD = 16000*500 - 1;        // Blink with 4 Hz 
+  SysTick->LOAD = 16000*500 - 1;        /* Blink with 4 Hz */
   SysTick->VAL = 0;
   SysTick->CTRL = 7;   /* enable, generate interrupt (SysTick_Handler), do not divide by 2 */
   
@@ -876,16 +938,11 @@ int main()
   tim3_init(500);
   fault_exti_init();
 
-
   SWD_Enable();
 
   for(;;)
   {     
-    // adc_get_multiple_values(adc_raw_sample_array, ADC_RAW_SAMPLE_CNT, 0);
-
     drawDisplay();
-    
     set_duty_by_var_pot();
   }
 }
-
