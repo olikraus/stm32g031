@@ -1,0 +1,91 @@
+# Schematic & PCB
+
+![Train Controller Schematic and PCB](train_ctrl_sch_pcb.jpg)
+
+# Track Section State Machine
+
+By reset / during init phase assign state SECTION_STATE_EMPTY and set D to zero.
+
+Next state calculation shall happen at the end of ADC sampling and analysis, exact
+sequence is:
+ 1. New TIM3 cycle starts with the given mode and triggers ADC sampling
+ 2. ADC sampling happens, including sampling of var pot and refint
+ 3. ADC sampling analysis, depending on the current mode, T&L, T or L are derived
+ 4. Next section state is calculated (see below)
+
+"PREPARE" states are required to update the input variables accordingly (however they might be redundant)
+
+## Inputs
+
+ - "is_transition_seen": T (boolean, values 0 and 1)
+ - "is_load_seen": L (boolean, values 0 and 1)
+
+## Internal Counter
+
+ - dbounce_cnt: D (uint16_t)
+
+## Constants
+
+ - transition debounce time, TDT = 4 (TIM3 cycles)
+ - load removed debounce time, LDT = 4 (TIM3 cycles)
+
+## Output
+
+TIM3 modes:
+  - "Coast with transition and load probe": Updates inputs T and L
+  - "Coast with transition probe": Updates input T
+  - "Drive": Updates input L, includes full stop mode, forward and reverse
+  
+
+  
+ 
+
+## SECTION_STATE_EMPTY
+
+TIM3 mode: "Coast with transition and load probe"
+ 
+ - if T==1, goto SECTION_STATE_TRANSITION_WAIT, change TIM3 mode to "Coast with transition probe"
+ - if L ==1 && T==0, goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
+ - if T==0 && L==0, stay in same state
+
+## SECTION_STATE_TRANSITION_WAIT
+ 
+TIM3 must be in "Coast with transition probe" mode
+ 
+ - if T==0, goto SECTION_STATE_TRANSITION_DEBOUNCE, assign TDT to D
+ - if T==1, stay in same state
+
+##  SECTION_STATE_TRANSITION_DEBOUNCE
+
+TIM3 must be in "Coast with transition probe" mode
+
+ - if T==1, goto SECTION_STATE_TRANSITION_WAIT
+ - if T==0 && D > 0, stay in same state, decrement D
+ - if T==0 && D==0, goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
+
+## SECTION_STATE_PREPARE_DRIVE
+
+TIM3 must be in "Drive" mode.
+
+Without condition, goto SECTION_STATE_DRIVE.
+
+## SECTION_STATE_DRIVE
+
+TIM3 must be in "Drive" mode.
+
+ - if L == 1 stay in same state
+ - if L == 0, goto SECTION_STATE_DRIVE_DEBOUNCE, assign LDT to D
+ 
+## SECTION_STATE_DRIVE_DEBOUNCE
+ 
+TIM3 must be in "Drive" mode.
+
+ - if L==1, goto SECTION_STATE_DRIVE
+ - if L==0 && D > 0, stay in same state, decrement D
+ - if L==0 && D==0, goto SECTION_STATE_PREPARE_EMPTY, set TIM3 mode: "Coast with transition and load probe"
+ 
+## SECTION_STATE_PREPARE_EMPTY
+
+TIM3 must be in "Coast with transition and load probe" mode.
+
+Without condition, goto SECTION_STATE_EMPTY.
