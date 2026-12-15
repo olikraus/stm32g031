@@ -85,7 +85,18 @@
 uint8_t u8x8_gpio_and_delay_stm32g0(u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, void *arg_ptr);
 void tim3_init(uint16_t hz);
 void fault_exti_init(void);
-void EXTI4_15_IRQHandler(void);
+void local_adc_init(void);
+void adc_sequence_init(void);
+void initDisplay(void);
+void SWD_Enable(void);
+
+uint16_t local_adc_get_value(uint8_t ch);
+void set_duty_by_var_pot(void);
+
+int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p);
+void copy_samples_to_display(void);
+void adc_prepare_sample_sequence(void);
+void adc_start_slow_sequence(void);
 void drv8876_set_forward(void);
 void drv8876_set_reverse(void);
 void drv8876_set_break(void);
@@ -93,20 +104,15 @@ void drv8876_set_coast_transition_probe(uint16_t probe_ticks);
 void drv8876_set_coast_load_probe(uint16_t probe_ticks);
 void process_transition_probe(void);
 void process_load_probe(void);
+void process_mode_update(void);
+
 void SysTick_Handler(void);
-int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p);
-void copy_samples_to_display(void);
-void local_adc_init(void);
-uint16_t local_adc_get_value(uint8_t ch);
-void adc_prepare_sample_sequence(void);
-void adc_start_slow_sequence(void);
-void adc_sequence_init(void);
+void EXTI4_15_IRQHandler(void);
 void DMA1_Channel1_IRQHandler(void);
+
 const char *U32ToHex(uint32_t value);
 void drawDisplay(void);
-void initDisplay(void);
-void SWD_Enable(void);
-void set_duty_by_var_pot(void);
+
 int main(void);
 
 
@@ -229,7 +235,7 @@ volatile uint16_t refint = 0;
 
 
 /* ========================================================================= */
-/* code                                                                      */
+/* init code                                                                 */
 /* ========================================================================= */
 
 void tim3_init(uint16_t hz)
@@ -314,13 +320,333 @@ void fault_exti_init(void)
   NVIC_EnableIRQ(EXTI4_15_IRQn);
 }
 
-void __attribute__ ((interrupt, used)) EXTI4_15_IRQHandler(void)
+void local_adc_init(void)
 {
-  if ( EXTI->FPR1 & EXTI_FPR1_FPIF8 )
+  short i;
+
+  /* DMA Clock Enable & Reset */
+  RCC->AHBENR |= RCC_AHBENR_DMA1EN;
+  __NOP(); __NOP();
+  RCC->AHBRSTR |= RCC_AHBRSTR_DMA1RST;
+  __NOP(); __NOP();
+  RCC->AHBRSTR &= ~RCC_AHBRSTR_DMA1RST;
+  __NOP(); __NOP();
+
+  /* ADC Clock Enable & Reset */
+  RCC->APBENR2 |= RCC_APBENR2_ADCEN;
+  __NOP(); __NOP();
+  RCC->APBRSTR2 |= RCC_APBRSTR2_ADCRST;
+  __NOP(); __NOP();
+  RCC->APBRSTR2 &= ~RCC_APBRSTR2_ADCRST;
+  __NOP(); __NOP();
+
+  /* ADC Basic Setup */
+  ADC1->IER = 0;
+  
+  /* Set ADC clock mode to PCLK/4 = 16 MHz while ADC is disabled */
+  ADC1->CFGR2 &= ~ADC_CFGR2_CKMODE;
+  ADC1->CFGR2 |= ADC_CFGR2_CKMODE_1;
+
+  /* Disable oversampler */
+  ADC1->CFGR2 &= ~ADC_CFGR2_OVSE;
+  ADC1->CFGR2 &= ~ADC_CFGR2_OVSS;
+  ADC1->CFGR2 &= ~ADC_CFGR2_OVSR;
+
+  /* Enable ADC voltage regulator */
+  ADC1->CR |= ADC_CR_ADVREGEN;
+  delay_micro_seconds(20);
+
+  /* Wake up VREFINT and temperature sensor */
+  ADC->CCR &= ~ADC_CCR_PRESC;
+  ADC->CCR |= ADC_CCR_VREFEN | ADC_CCR_TSEN;
+  __NOP(); __NOP();
+
+  /* Calibration */
+  if ((ADC1->CR & ADC_CR_ADEN) != 0)
   {
-    EXTI->FPR1 = EXTI_FPR1_FPIF8; /* Clear pending flag */
-    is_fault = 1;
+    ADC1->CR &= (uint32_t)(ADC_CR_ADDIS);
   }
+  
+  ADC1->CR |= ADC_CR_ADCAL;
+  while ((ADC1->ISR & ADC_ISR_EOCAL) == 0)
+    ;
+  ADC1->ISR |= ADC_ISR_EOCAL;
+
+  for( i = 0; i < 64; i++ )
+    __NOP();
+
+  /* Result configuration */
+  ADC1->CFGR1 &= ~ADC_CFGR1_ALIGN;
+  ADC1->CFGR1 &= ~ADC_CFGR1_RES;
+
+  /* Enable ADC */
+  ADC1->ISR |= ADC_ISR_ADRDY;
+  ADC1->CR |= ADC_CR_ADEN;
+  while ((ADC1->ISR & ADC_ISR_ADRDY) == 0)
+    ;
+}
+
+void adc_sequence_init(void)
+{
+  /* Connect DMAMUX1 Channel 0 to ADC (DMA Request ID 5 = ADC) */
+  DMAMUX1_Channel0->CCR = 5 << DMAMUX_CxCR_DMAREQ_ID_Pos;
+
+  /* Enable DMA1 Channel 1 interrupt in NVIC */
+  NVIC_SetPriority(DMA1_Channel1_IRQn, 1);
+  NVIC_EnableIRQ(DMA1_Channel1_IRQn);
+
+  /* Arm the first sample sequence */
+  adc_prepare_sample_sequence();
+}
+
+void initDisplay(void)
+{
+  /* setup display */
+  u8g2_Setup_ssd1306_i2c_128x64_noname_f(&u8g2, U8G2_R0, u8x8_byte_sw_i2c, u8x8_gpio_and_delay_stm32g0);
+  u8g2_InitDisplay(&u8g2);
+  u8g2_SetPowerSave(&u8g2, 0);
+}
+
+void SWD_Enable(void)
+{
+  RCC->APBENR1 |= RCC_APBENR1_DBGEN;
+  RCC->IOPENR |= RCC_IOPENR_GPIOAEN;
+  FLASH->ACR |= FLASH_ACR_DBG_SWEN;
+
+  /* PA13 und PA14: Alternate Function */
+  GPIOA->MODER &= ~((3UL << 26) | (3UL << 28));
+  GPIOA->MODER |=  ((2UL << 26) | (2UL << 28));
+
+  /* Both Pins: AF0 */
+  GPIOA->AFR[1] &= ~((15UL << 20) | (15UL << 24));
+
+  /* PA13 Pull-up, PA14 Pull-down */
+  GPIOA->PUPDR &= ~((3UL << 26) | (3UL << 28));
+  GPIOA->PUPDR |=  ((1UL << 26) | (2UL << 28));
+}
+
+
+/* ========================================================================= */
+/* hardware related utility functions                                        */
+/* ========================================================================= */
+
+uint16_t local_adc_get_value(uint8_t ch)
+{
+  uint32_t dummyread __attribute__((unused));
+  unsigned short timeout = 20000;
+  
+  if ( (ADC1->CR & ADC_CR_ADEN)==0 )
+  {
+    local_adc_init();
+    return 0;
+  }
+
+  /* stop any pending conversion */
+  ADC1->CR |= ADC_CR_ADSTP;
+  while( ADC1->CR & ADC_CR_ADSTP )
+      ;
+
+  dummyread = ADC1->DR;
+
+  /* CONFIGURE ADC for software single conversion */
+  ADC1->CFGR1 &= ~ADC_CFGR1_DMAEN;
+  ADC1->CFGR1 &= ~ADC_CFGR1_CONT;
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;
+  ADC1->CHSELR = 1 << ch;
+  
+  ADC1->SMPR &= ~ADC_SMPR_SMP1;
+  ADC1->SMPR &= ~ADC_SMPR_SMP2;
+  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;              /* 39.5 ADC clock cycles */
+
+  /* DO CONVERSION */
+  ADC1->CR |= ADC_CR_ADSTART;
+  while ((ADC1->ISR & ADC_ISR_EOC) == 0)
+  {
+    if ( timeout == 0 )
+      return 0;
+    timeout--;
+  }
+  return ADC1->DR;
+}
+
+void set_duty_by_var_pot(void)
+{
+    uint16_t adc = varpot;
+    uint32_t adc_zero_range = (ADC_MAX * VAR_POT_ZERO_RANGE) / 100;
+    uint32_t adc_sleep_range = (ADC_MAX * VAR_POT_SLEEP_RANGE) / 100;
+    
+    uint32_t duty_low = (ADC_MAX / 2) - (adc_zero_range / 2);
+    uint32_t duty_high = (ADC_MAX / 2) + (adc_zero_range / 2);
+
+    uint32_t sleep_low = (ADC_MAX / 2) - (adc_sleep_range / 2);
+    uint32_t sleep_high = (ADC_MAX / 2) + (adc_sleep_range / 2);
+    
+    tim3_duty = 0;
+
+    if ( adc <= duty_low )
+    {
+      if ( duty_low > 0 )
+      {
+        tim3_duty = ((uint32_t)(duty_low - adc) * TIM3_ARR) / duty_low;
+      }
+      else
+      {
+        tim3_duty = TIM3_ARR;
+      }
+      current_duty = tim3_duty;
+      driver_mode_requested_char = 'R';
+    }
+    else if ( adc < sleep_low )
+    {
+      tim3_duty = 0;
+      driver_mode_requested_char = 'B';
+    }
+    else if ( adc <= sleep_high )
+    {
+      tim3_duty = 0;
+      current_probe_ticks = 25;
+      driver_mode_requested_char = 'C';
+    }
+    else if ( adc < duty_high )
+    {
+      tim3_duty = 0;
+      driver_mode_requested_char = 'B';
+    }
+    else
+    {
+      uint32_t span = ADC_MAX - duty_high;
+      if ( span > 0 )
+      {
+        tim3_duty = ((uint32_t)(adc - duty_high) * TIM3_ARR) / span;
+      }
+      else
+      {
+        tim3_duty = TIM3_ARR;
+      }
+      current_duty = tim3_duty;
+      driver_mode_requested_char = 'F';
+    }
+}
+
+
+/* ========================================================================= */
+/* interrupt service code (including ISR helper functions)                   */
+/* ========================================================================= */
+
+int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p)
+{
+  int32_t n;
+  n = ((1<<LOW_PASS_BITS)-p) * (*a) + p * x ;
+  n >>= LOW_PASS_BITS;
+  *a = n;
+  return n;
+}
+
+void copy_samples_to_display(void)
+{
+  uint16_t min_val = 4095;
+  uint16_t max_val = 0;
+  for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+  {
+    uint16_t val = adc_sample_array[i];
+    display_sample_array[i] = val;
+    if ( val < min_val )
+      min_val = val;
+    if ( val > max_val )
+      max_val = val;
+  }
+  sample_min = min_val;
+  sample_max = max_val;
+}
+
+void adc_prepare_sample_sequence(void)
+{
+  /* Stop any active conversion */
+  if ( ADC1->CR & ADC_CR_ADSTART )
+  {
+    ADC1->CR |= ADC_CR_ADSTP;
+    while ( ADC1->CR & ADC_CR_ADSTP )
+      ;
+  }
+
+  /* Dummy read */
+  (void)ADC1->DR;
+
+  /* Select Channel 3 (PA3, Current Sense) */
+  ADC1->CHSELR = 1 << 3;
+
+  /* Minimum sampling time (1.5 ADC cycles) for fast initial section sampling */
+  ADC1->SMPR &= ~ADC_SMPR_SMP1;
+
+  /* Configure ADC: one-shot DMA mode, continuous conversion */
+  ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
+  ADC1->CFGR1 |= ADC_CFGR1_DMAEN;     /* Enable DMA in ADC */
+  ADC1->CFGR1 |= ADC_CFGR1_CONT;      /* Continuous conversion */
+
+  /* Configure hardware trigger TRG3 (TIM3_TRGO) on rising edge */
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTSEL;
+  ADC1->CFGR1 |= ADC_CFGR1_EXTSEL_0 | ADC_CFGR1_EXTSEL_1;   /* 011: TRG3 = TIM3_TRGO */
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;
+  ADC1->CFGR1 |= ADC_CFGR1_EXTEN_0;                          /* 01: Rising edge */
+
+  /* Configure DMA1 Channel 1 for ADC_SAMPLE_CNT transfers */
+  DMA1_Channel1->CCR = 0;             /* Disable channel */
+  DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1; /* Clear flags */
+  DMA1_Channel1->CNDTR = ADC_SAMPLE_CNT;
+  DMA1_Channel1->CPAR = (uint32_t)&(ADC1->DR);
+  DMA1_Channel1->CMAR = (uint32_t)adc_sample_array;
+  DMA1_Channel1->CCR = DMA_CCR_PL        /* Highest priority */
+                     | DMA_CCR_TCIE      /* Transfer Complete Interrupt Enable */
+                     | DMA_CCR_MINC      /* Memory increment */
+                     | DMA_CCR_MSIZE_0   /* 16-bit memory access */
+                     | DMA_CCR_PSIZE_0   /* 16-bit peripheral access */
+                     | DMA_CCR_EN;       /* Enable DMA Channel 1 */
+
+  /* Arm the ADC: waiting for TIM3 TRGO */
+  ADC1->CR |= ADC_CR_ADSTART;
+}
+
+void adc_start_slow_sequence(void)
+{
+  /* Stop continuous mode from previous phase if still active */
+  if ( ADC1->CR & ADC_CR_ADSTART )
+  {
+    ADC1->CR |= ADC_CR_ADSTP;
+    while ( ADC1->CR & ADC_CR_ADSTP )
+      ;
+  }
+
+  /* Dummy read */
+  (void)ADC1->DR;
+
+  /* Select Channel 0 (PA0, Varpot) and Channel 13 (VREFINT, Bandgap) */
+  ADC1->CHSELR = (1 << 0) | (1 << 13);
+
+  /* Sampling time for slow channels: 39.5 ADC cycles */
+  ADC1->SMPR &= ~ADC_SMPR_SMP1;
+  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;
+
+  /* Configure ADC: one-shot DMA mode, single sequence (not continuous), software triggered */
+  ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
+  ADC1->CFGR1 |= ADC_CFGR1_DMAEN;     /* Enable DMA in ADC */
+  ADC1->CFGR1 &= ~ADC_CFGR1_CONT;     /* Single scan of the 2 channels */
+  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;    /* Software trigger */
+
+  /* Configure DMA1 Channel 1 for 2 transfers into adc_slow_values */
+  DMA1_Channel1->CCR = 0;             /* Disable channel */
+  DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1; /* Clear flags */
+  DMA1_Channel1->CNDTR = 2;
+  DMA1_Channel1->CPAR = (uint32_t)&(ADC1->DR);
+  DMA1_Channel1->CMAR = (uint32_t)adc_slow_values;
+  DMA1_Channel1->CCR = DMA_CCR_PL        /* Highest priority */
+                     | DMA_CCR_TCIE      /* Transfer Complete Interrupt Enable */
+                     | DMA_CCR_MINC      /* Memory increment */
+                     | DMA_CCR_MSIZE_0   /* 16-bit memory access */
+                     | DMA_CCR_PSIZE_0   /* 16-bit peripheral access */
+                     | DMA_CCR_EN;       /* Enable DMA Channel 1 */
+
+  /* Start conversion immediately */
+  ADC1->CR |= ADC_CR_ADSTART;
 }
 
 void drv8876_set_forward(void)
@@ -449,243 +775,84 @@ void process_load_probe(void)
   }
 }
 
+/*
+  Process requested or current driver mode updates (Forward, Reverse, Break, Coast / Probing).
+  Called during slow ADC conversion completion in DMA1_Channel1_IRQHandler.
+
+  Side Effects:
+    - Updates motor driver PWM/CCMR settings via drv8876_set_*().
+    - Updates active driver mode and probe state machine.
+*/
+void process_mode_update(void)
+{
+  /* Check if a mode change is requested */
+  if ( driver_mode_requested_char != driver_mode_current_char )
+  {
+    if ( driver_mode_requested_char == 'F' )
+    {
+      drv8876_set_forward();
+    }
+    else if ( driver_mode_requested_char == 'R' )
+    {
+      drv8876_set_reverse();
+    }
+    else if ( driver_mode_requested_char == 'B' )
+    {
+      drv8876_set_break();
+    }
+    else if ( driver_mode_requested_char == 'C' )
+    {
+      drv8876_set_coast_transition_probe(current_probe_ticks);
+    }
+  }
+  else
+  {
+    if ( driver_mode_current_char == 'F' )
+    {
+      uint16_t duty = tim3_duty;
+      if ( duty > TIM3_ARR ) duty = TIM3_ARR;
+      TIM3->CCR1 = duty;
+    }
+    else if ( driver_mode_current_char == 'R' )
+    {
+      uint16_t duty = tim3_duty;
+      if ( duty > TIM3_ARR ) duty = TIM3_ARR;
+      TIM3->CCR2 = duty;
+    }
+    else if ( driver_mode_current_char == 'C' )
+    {
+      /* Already in Coast mode: process probe state machine alternation */
+      if ( is_transition_seen )
+      {
+        drv8876_set_coast_transition_probe(current_probe_ticks);
+      }
+      else
+      {
+        if ( probe_state == PROBE_STATE_TRANSITION )
+        {
+          drv8876_set_coast_load_probe(current_probe_ticks);
+        }
+        else
+        {
+          drv8876_set_coast_transition_probe(current_probe_ticks);
+        }
+      }
+    }
+  }
+}
+
 void __attribute__ ((interrupt, used)) SysTick_Handler(void)
 {
   SysTickCount++;  
 }
 
-int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p)
+void __attribute__ ((interrupt, used)) EXTI4_15_IRQHandler(void)
 {
-  int32_t n;
-  n = ((1<<LOW_PASS_BITS)-p) * (*a) + p * x ;
-  n >>= LOW_PASS_BITS;
-  *a = n;
-  return n;
-}
-
-void copy_samples_to_display(void)
-{
-  uint16_t min_val = 4095;
-  uint16_t max_val = 0;
-  for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+  if ( EXTI->FPR1 & EXTI_FPR1_FPIF8 )
   {
-    uint16_t val = adc_sample_array[i];
-    display_sample_array[i] = val;
-    if ( val < min_val )
-      min_val = val;
-    if ( val > max_val )
-      max_val = val;
+    EXTI->FPR1 = EXTI_FPR1_FPIF8; /* Clear pending flag */
+    is_fault = 1;
   }
-  sample_min = min_val;
-  sample_max = max_val;
-}
-
-void local_adc_init(void)
-{
-  short i;
-
-  /* DMA Clock Enable & Reset */
-  RCC->AHBENR |= RCC_AHBENR_DMA1EN;
-  __NOP(); __NOP();
-  RCC->AHBRSTR |= RCC_AHBRSTR_DMA1RST;
-  __NOP(); __NOP();
-  RCC->AHBRSTR &= ~RCC_AHBRSTR_DMA1RST;
-  __NOP(); __NOP();
-
-  /* ADC Clock Enable & Reset */
-  RCC->APBENR2 |= RCC_APBENR2_ADCEN;
-  __NOP(); __NOP();
-  RCC->APBRSTR2 |= RCC_APBRSTR2_ADCRST;
-  __NOP(); __NOP();
-  RCC->APBRSTR2 &= ~RCC_APBRSTR2_ADCRST;
-  __NOP(); __NOP();
-
-  /* ADC Basic Setup */
-  ADC1->IER = 0;
-  
-  /* Set ADC clock mode to PCLK/4 = 16 MHz while ADC is disabled */
-  ADC1->CFGR2 &= ~ADC_CFGR2_CKMODE;
-  ADC1->CFGR2 |= ADC_CFGR2_CKMODE_1;
-
-  /* Disable oversampler */
-  ADC1->CFGR2 &= ~ADC_CFGR2_OVSE;
-  ADC1->CFGR2 &= ~ADC_CFGR2_OVSS;
-  ADC1->CFGR2 &= ~ADC_CFGR2_OVSR;
-
-  /* Enable ADC voltage regulator */
-  ADC1->CR |= ADC_CR_ADVREGEN;
-  delay_micro_seconds(20);
-
-  /* Wake up VREFINT and temperature sensor */
-  ADC->CCR &= ~ADC_CCR_PRESC;
-  ADC->CCR |= ADC_CCR_VREFEN | ADC_CCR_TSEN;
-  __NOP(); __NOP();
-
-  /* Calibration */
-  if ((ADC1->CR & ADC_CR_ADEN) != 0)
-  {
-    ADC1->CR &= (uint32_t)(ADC_CR_ADDIS);
-  }
-  
-  ADC1->CR |= ADC_CR_ADCAL;
-  while ((ADC1->ISR & ADC_ISR_EOCAL) == 0)
-    ;
-  ADC1->ISR |= ADC_ISR_EOCAL;
-
-  for( i = 0; i < 64; i++ )
-    __NOP();
-
-  /* Result configuration */
-  ADC1->CFGR1 &= ~ADC_CFGR1_ALIGN;
-  ADC1->CFGR1 &= ~ADC_CFGR1_RES;
-
-  /* Enable ADC */
-  ADC1->ISR |= ADC_ISR_ADRDY;
-  ADC1->CR |= ADC_CR_ADEN;
-  while ((ADC1->ISR & ADC_ISR_ADRDY) == 0)
-    ;
-}
-
-uint16_t local_adc_get_value(uint8_t ch)
-{
-  uint32_t dummyread __attribute__((unused));
-  unsigned short timeout = 20000;
-  
-  if ( (ADC1->CR & ADC_CR_ADEN)==0 )
-  {
-    local_adc_init();
-    return 0;
-  }
-
-  /* stop any pending conversion */
-  ADC1->CR |= ADC_CR_ADSTP;
-  while( ADC1->CR & ADC_CR_ADSTP )
-      ;
-
-  dummyread = ADC1->DR;
-
-  /* CONFIGURE ADC for software single conversion */
-  ADC1->CFGR1 &= ~ADC_CFGR1_DMAEN;
-  ADC1->CFGR1 &= ~ADC_CFGR1_CONT;
-  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;
-  ADC1->CHSELR = 1 << ch;
-  
-  ADC1->SMPR &= ~ADC_SMPR_SMP1;
-  ADC1->SMPR &= ~ADC_SMPR_SMP2;
-  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;              /* 39.5 ADC clock cycles */
-
-  /* DO CONVERSION */
-  ADC1->CR |= ADC_CR_ADSTART;
-  while ((ADC1->ISR & ADC_ISR_EOC) == 0)
-  {
-    if ( timeout == 0 )
-      return 0;
-    timeout--;
-  }
-  return ADC1->DR;
-}
-
-void adc_prepare_sample_sequence(void)
-{
-  /* Stop any active conversion */
-  if ( ADC1->CR & ADC_CR_ADSTART )
-  {
-    ADC1->CR |= ADC_CR_ADSTP;
-    while ( ADC1->CR & ADC_CR_ADSTP )
-      ;
-  }
-
-  /* Dummy read */
-  (void)ADC1->DR;
-
-  /* Select Channel 3 (PA3, Current Sense) */
-  ADC1->CHSELR = 1 << 3;
-
-  /* Minimum sampling time (1.5 ADC cycles) for fast initial section sampling */
-  ADC1->SMPR &= ~ADC_SMPR_SMP1;
-
-  /* Configure ADC: one-shot DMA mode, continuous conversion */
-  ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
-  ADC1->CFGR1 |= ADC_CFGR1_DMAEN;     /* Enable DMA in ADC */
-  ADC1->CFGR1 |= ADC_CFGR1_CONT;      /* Continuous conversion */
-
-  /* Configure hardware trigger TRG3 (TIM3_TRGO) on rising edge */
-  ADC1->CFGR1 &= ~ADC_CFGR1_EXTSEL;
-  ADC1->CFGR1 |= ADC_CFGR1_EXTSEL_0 | ADC_CFGR1_EXTSEL_1;   /* 011: TRG3 = TIM3_TRGO */
-  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;
-  ADC1->CFGR1 |= ADC_CFGR1_EXTEN_0;                          /* 01: Rising edge */
-
-  /* Configure DMA1 Channel 1 for ADC_SAMPLE_CNT transfers */
-  DMA1_Channel1->CCR = 0;             /* Disable channel */
-  DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1; /* Clear flags */
-  DMA1_Channel1->CNDTR = ADC_SAMPLE_CNT;
-  DMA1_Channel1->CPAR = (uint32_t)&(ADC1->DR);
-  DMA1_Channel1->CMAR = (uint32_t)adc_sample_array;
-  DMA1_Channel1->CCR = DMA_CCR_PL        /* Highest priority */
-                     | DMA_CCR_TCIE      /* Transfer Complete Interrupt Enable */
-                     | DMA_CCR_MINC      /* Memory increment */
-                     | DMA_CCR_MSIZE_0   /* 16-bit memory access */
-                     | DMA_CCR_PSIZE_0   /* 16-bit peripheral access */
-                     | DMA_CCR_EN;       /* Enable DMA Channel 1 */
-
-  /* Arm the ADC: waiting for TIM3 TRGO */
-  ADC1->CR |= ADC_CR_ADSTART;
-}
-
-void adc_start_slow_sequence(void)
-{
-  /* Stop continuous mode from previous phase if still active */
-  if ( ADC1->CR & ADC_CR_ADSTART )
-  {
-    ADC1->CR |= ADC_CR_ADSTP;
-    while ( ADC1->CR & ADC_CR_ADSTP )
-      ;
-  }
-
-  /* Dummy read */
-  (void)ADC1->DR;
-
-  /* Select Channel 0 (PA0, Varpot) and Channel 13 (VREFINT, Bandgap) */
-  ADC1->CHSELR = (1 << 0) | (1 << 13);
-
-  /* Sampling time for slow channels: 39.5 ADC cycles */
-  ADC1->SMPR &= ~ADC_SMPR_SMP1;
-  ADC1->SMPR |= ADC_SMPR_SMP1_0 | ADC_SMPR_SMP1_2;
-
-  /* Configure ADC: one-shot DMA mode, single sequence (not continuous), software triggered */
-  ADC1->CFGR1 &= ~ADC_CFGR1_DMACFG;   /* One-shot DMA mode */
-  ADC1->CFGR1 |= ADC_CFGR1_DMAEN;     /* Enable DMA in ADC */
-  ADC1->CFGR1 &= ~ADC_CFGR1_CONT;     /* Single scan of the 2 channels */
-  ADC1->CFGR1 &= ~ADC_CFGR1_EXTEN;    /* Software trigger */
-
-  /* Configure DMA1 Channel 1 for 2 transfers into adc_slow_values */
-  DMA1_Channel1->CCR = 0;             /* Disable channel */
-  DMA1->IFCR = DMA_IFCR_CTCIF1 | DMA_IFCR_CGIF1; /* Clear flags */
-  DMA1_Channel1->CNDTR = 2;
-  DMA1_Channel1->CPAR = (uint32_t)&(ADC1->DR);
-  DMA1_Channel1->CMAR = (uint32_t)adc_slow_values;
-  DMA1_Channel1->CCR = DMA_CCR_PL        /* Highest priority */
-                     | DMA_CCR_TCIE      /* Transfer Complete Interrupt Enable */
-                     | DMA_CCR_MINC      /* Memory increment */
-                     | DMA_CCR_MSIZE_0   /* 16-bit memory access */
-                     | DMA_CCR_PSIZE_0   /* 16-bit peripheral access */
-                     | DMA_CCR_EN;       /* Enable DMA Channel 1 */
-
-  /* Start conversion immediately */
-  ADC1->CR |= ADC_CR_ADSTART;
-}
-
-void adc_sequence_init(void)
-{
-  /* Connect DMAMUX1 Channel 0 to ADC (DMA Request ID 5 = ADC) */
-  DMAMUX1_Channel0->CCR = 5 << DMAMUX_CxCR_DMAREQ_ID_Pos;
-
-  /* Enable DMA1 Channel 1 interrupt in NVIC */
-  NVIC_SetPriority(DMA1_Channel1_IRQn, 1);
-  NVIC_EnableIRQ(DMA1_Channel1_IRQn);
-
-  /* Arm the first sample sequence */
-  adc_prepare_sample_sequence();
 }
 
 void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
@@ -713,64 +880,16 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
     varpot = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 11);
     refint = adc_slow_values[1];
 
-    /* Check if a mode change is requested */
-    if ( driver_mode_requested_char != driver_mode_current_char )
-    {
-      if ( driver_mode_requested_char == 'F' )
-      {
-        drv8876_set_forward();
-      }
-      else if ( driver_mode_requested_char == 'R' )
-      {
-        drv8876_set_reverse();
-      }
-      else if ( driver_mode_requested_char == 'B' )
-      {
-        drv8876_set_break();
-      }
-      else if ( driver_mode_requested_char == 'C' )
-      {
-        drv8876_set_coast_transition_probe(current_probe_ticks);
-      }
-    }
-    else
-    {
-      if ( driver_mode_current_char == 'F' )
-      {
-        uint16_t duty = tim3_duty;
-        if ( duty > TIM3_ARR ) duty = TIM3_ARR;
-        TIM3->CCR1 = duty;
-      }
-      else if ( driver_mode_current_char == 'R' )
-      {
-        uint16_t duty = tim3_duty;
-        if ( duty > TIM3_ARR ) duty = TIM3_ARR;
-        TIM3->CCR2 = duty;
-      }
-      else if ( driver_mode_current_char == 'C' )
-      {
-        /* Already in Coast mode: process probe state machine alternation */
-        if ( is_transition_seen )
-        {
-          drv8876_set_coast_transition_probe(current_probe_ticks);
-        }
-        else
-        {
-          if ( probe_state == PROBE_STATE_TRANSITION )
-          {
-            drv8876_set_coast_load_probe(current_probe_ticks);
-          }
-          else
-          {
-            drv8876_set_coast_transition_probe(current_probe_ticks);
-          }
-        }
-      }
-    }
+    process_mode_update();
 
     adc_prepare_sample_sequence();
   }
 }
+
+
+/* ========================================================================= */
+/* OLED output including display util functions like U32ToHex                */
+/* ========================================================================= */
 
 const char *U32ToHex(uint32_t value)
 {
@@ -844,90 +963,10 @@ void drawDisplay(void)
   u8g2_SendBuffer(&u8g2);
 }
 
-void initDisplay(void)
-{
-  /* setup display */
-  u8g2_Setup_ssd1306_i2c_128x64_noname_f(&u8g2, U8G2_R0, u8x8_byte_sw_i2c, u8x8_gpio_and_delay_stm32g0);
-  u8g2_InitDisplay(&u8g2);
-  u8g2_SetPowerSave(&u8g2, 0);
-}
 
-void SWD_Enable(void)
-{
-  RCC->APBENR1 |= RCC_APBENR1_DBGEN;
-  RCC->IOPENR |= RCC_IOPENR_GPIOAEN;
-  FLASH->ACR |= FLASH_ACR_DBG_SWEN;
-
-  /* PA13 und PA14: Alternate Function */
-  GPIOA->MODER &= ~((3UL << 26) | (3UL << 28));
-  GPIOA->MODER |=  ((2UL << 26) | (2UL << 28));
-
-  /* Both Pins: AF0 */
-  GPIOA->AFR[1] &= ~((15UL << 20) | (15UL << 24));
-
-  /* PA13 Pull-up, PA14 Pull-down */
-  GPIOA->PUPDR &= ~((3UL << 26) | (3UL << 28));
-  GPIOA->PUPDR |=  ((1UL << 26) | (2UL << 28));
-}
-
-void set_duty_by_var_pot(void)
-{
-    uint16_t adc = varpot;
-    uint32_t adc_zero_range = (ADC_MAX * VAR_POT_ZERO_RANGE) / 100;
-    uint32_t adc_sleep_range = (ADC_MAX * VAR_POT_SLEEP_RANGE) / 100;
-    
-    uint32_t duty_low = (ADC_MAX / 2) - (adc_zero_range / 2);
-    uint32_t duty_high = (ADC_MAX / 2) + (adc_zero_range / 2);
-
-    uint32_t sleep_low = (ADC_MAX / 2) - (adc_sleep_range / 2);
-    uint32_t sleep_high = (ADC_MAX / 2) + (adc_sleep_range / 2);
-    
-    tim3_duty = 0;
-
-    if ( adc <= duty_low )
-    {
-      if ( duty_low > 0 )
-      {
-        tim3_duty = ((uint32_t)(duty_low - adc) * TIM3_ARR) / duty_low;
-      }
-      else
-      {
-        tim3_duty = TIM3_ARR;
-      }
-      current_duty = tim3_duty;
-      driver_mode_requested_char = 'R';
-    }
-    else if ( adc < sleep_low )
-    {
-      tim3_duty = 0;
-      driver_mode_requested_char = 'B';
-    }
-    else if ( adc <= sleep_high )
-    {
-      tim3_duty = 0;
-      current_probe_ticks = 25;
-      driver_mode_requested_char = 'C';
-    }
-    else if ( adc < duty_high )
-    {
-      tim3_duty = 0;
-      driver_mode_requested_char = 'B';
-    }
-    else
-    {
-      uint32_t span = ADC_MAX - duty_high;
-      if ( span > 0 )
-      {
-        tim3_duty = ((uint32_t)(adc - duty_high) * TIM3_ARR) / span;
-      }
-      else
-      {
-        tim3_duty = TIM3_ARR;
-      }
-      current_duty = tim3_duty;
-      driver_mode_requested_char = 'F';
-    }
-}
+/* ========================================================================= */
+/* main function                                                             */
+/* ========================================================================= */
 
 int main(void)
 {
