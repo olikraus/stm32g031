@@ -122,11 +122,29 @@ typedef enum {
 /* I2C Multi-Device Protocol */
 #define I2C_DEVICE_CNT 16
 
+/* I2C Status Constants */
+#define I2C_STATUS_UNKNOWN    0
+#define I2C_STATUS_EMPTY      1
+#define I2C_STATUS_NOT_MOVING 2
+#define I2C_STATUS_FORWARD    4
+#define I2C_STATUS_REVERSE    5
+
 struct i2c_device_struct
 {
   uint8_t status; /* 0=unknown, 1=empty, 2=not moving, 4=forward, 5=reverse */
   uint16_t duty;
 };
+
+struct i2c_tx_device_struct
+{
+  uint8_t address;    /* 0x00 for general call */
+  uint8_t device_id;  /* value from the global device_id variable */
+  uint8_t status;     /* 0=unknown, 1=empty, 2=not moving, 4=forward, 5=reverse */
+  uint16_t duty;
+};
+
+/* Display configuration: uncomment to show I2C device status instead of ADC waveform */
+#define DISPLAY_SHOW_I2C_DEVICES
 
 
 /* ========================================================================= */
@@ -160,6 +178,8 @@ void process_section_state_machine(void);
 void process_mode_update(void);
 
 void i2c_receiver_init(void);
+void i2c_tx_start(void);
+void i2c_tx_queue_from_section_state(void);
 void I2C1_IRQHandler(void);
 
 void SysTick_Handler(void);
@@ -238,8 +258,16 @@ volatile section_state_t section_state = SECTION_STATE_EMPTY;
 volatile uint16_t section_debounce_cnt = 0;
 
 /* Remote I2C device status table */
-/* Written: i2c_receiver_init(), I2C1_IRQHandler() | Read: application */
+/* Written: i2c_receiver_init(), I2C1_IRQHandler() | Read: application, drawDisplay() */
 volatile struct i2c_device_struct i2c_device_list[I2C_DEVICE_CNT];
+
+/* I2C Transmitter Buffers and Flags */
+/* Written: i2c_tx_queue_from_section_state(), I2C1_IRQHandler() | Read: I2C1_IRQHandler(), i2c_tx_queue_from_section_state() */
+volatile struct i2c_tx_device_struct i2c_tx_send;
+volatile uint8_t is_i2c_tx_send_active = 0;
+volatile struct i2c_tx_device_struct i2c_tx_queue;
+volatile uint8_t is_i2c_tx_queue_filled = 0;
+volatile uint8_t i2c_tx_retry_cnt = 0;
 
 /* DMA transfer interrupt counter */
 /* Written: DMA1_Channel1_IRQHandler() | Read: (none, debug) */
@@ -525,6 +553,7 @@ uint16_t local_adc_get_value(uint8_t ch)
 
 void set_duty_by_var_pot(void)
 {
+    uint16_t prev_duty = current_duty;
     uint16_t adc = varpot;
     uint32_t adc_zero_range = (ADC_MAX * VAR_POT_ZERO_RANGE) / 100;
     
@@ -561,6 +590,11 @@ void set_duty_by_var_pot(void)
       }
     }
     current_duty = tim3_duty;
+
+    if ( current_duty != prev_duty )
+    {
+      i2c_tx_queue_from_section_state();
+    }
 }
 
 
@@ -806,6 +840,7 @@ void process_load_probe(void)
 */
 void process_section_state_machine(void)
 {
+  section_state_t prev_state = section_state;
   uint8_t t = is_transition_seen;
   uint8_t l = is_load_seen;
 
@@ -910,6 +945,11 @@ void process_section_state_machine(void)
       /* In step 1: forward drive only, duty cycle forwarded from potentiometer */
       driver_mode_requested_char = 'F';
       break;
+  }
+
+  if ( section_state != prev_state )
+  {
+    i2c_tx_queue_from_section_state();
   }
 }
 
@@ -1042,7 +1082,7 @@ void i2c_receiver_init(void)
   /* Clear remote device status table */
   for ( uint8_t i = 0; i < I2C_DEVICE_CNT; i++ )
   {
-    i2c_device_list[i].status = 0;
+    i2c_device_list[i].status = I2C_STATUS_UNKNOWN;
     i2c_device_list[i].duty = 0;
   }
 
@@ -1080,11 +1120,11 @@ void i2c_receiver_init(void)
   /* Enable General Call addressing (address 0x00) */
   I2C1->CR1 |= I2C_CR1_GCEN;
 
-  /* Disable clock stretching (NOSTRETCH = 1) */
-  I2C1->CR1 |= I2C_CR1_NOSTRETCH;
+  /* Clock stretching must remain enabled (NOSTRETCH = 0) in master mode */
+  I2C1->CR1 &= ~I2C_CR1_NOSTRETCH;
 
-  /* Enable interrupts: RXNE, ADDR, STOP, ERR */
-  I2C1->CR1 |= I2C_CR1_RXIE | I2C_CR1_ADDRIE | I2C_CR1_STOPIE | I2C_CR1_ERRIE;
+  /* Enable interrupts: RXNE, TXIS, ADDR, NACK, STOP, ERR */
+  I2C1->CR1 |= I2C_CR1_RXIE | I2C_CR1_TXIE | I2C_CR1_ADDRIE | I2C_CR1_NACKIE | I2C_CR1_STOPIE | I2C_CR1_ERRIE;
 
   /* Enable peripheral */
   I2C1->CR1 |= I2C_CR1_PE;
@@ -1092,6 +1132,86 @@ void i2c_receiver_init(void)
   /* Configure NVIC for I2C1 interrupt */
   NVIC_SetPriority(I2C1_IRQn, 1);
   NVIC_EnableIRQ(I2C1_IRQn);
+}
+
+
+/* ========================================================================= */
+/* i2c transmitter                                                           */
+/* ========================================================================= */
+
+static volatile uint8_t i2c_tx_cnt = 0;
+
+/*
+  Initiate IRQ-driven General Call master transmission (address 0x00, write, 5 bytes, AUTOEND)
+*/
+void i2c_tx_start(void)
+{
+  i2c_tx_cnt = 0;
+  /* Configure CR2: General Call address 0x00 (SADD=0), 5 bytes payload, AUTOEND=1, START=1 */
+  I2C1->CR2 = (5UL << I2C_CR2_NBYTES_Pos) | I2C_CR2_AUTOEND | I2C_CR2_START;
+}
+
+/*
+  Derive I2C status and duty from current section state and current duty,
+  then atomically populate the transmit queue.
+*/
+void i2c_tx_queue_from_section_state(void)
+{
+  uint8_t status;
+  uint16_t duty;
+
+  switch ( section_state )
+  {
+    case SECTION_STATE_EMPTY:
+    case SECTION_STATE_PREPARE_EMPTY:
+    case SECTION_STATE_TRANSITION_WAIT:
+    case SECTION_STATE_TRANSITION_DEBOUNCE:
+      status = I2C_STATUS_EMPTY;
+      duty = 0;
+      break;
+
+    case SECTION_STATE_PREPARE_DRIVE:
+    case SECTION_STATE_DRIVE:
+    case SECTION_STATE_DRIVE_DEBOUNCE:
+      duty = current_duty;
+      if ( duty == 0 )
+      {
+        status = I2C_STATUS_NOT_MOVING;
+      }
+      else
+      {
+        status = I2C_STATUS_FORWARD;
+      }
+      break;
+
+    default:
+      status = I2C_STATUS_UNKNOWN;
+      duty = 0;
+      break;
+  }
+
+  __disable_irq();
+
+  i2c_tx_queue.address = 0x00;
+  i2c_tx_queue.device_id = device_id;
+  i2c_tx_queue.status = status;
+  i2c_tx_queue.duty = duty;
+  is_i2c_tx_queue_filled = 1;
+
+  if ( !is_i2c_tx_send_active )
+  {
+    i2c_tx_send = i2c_tx_queue;
+    is_i2c_tx_send_active = 1;
+    is_i2c_tx_queue_filled = 0;
+    i2c_tx_retry_cnt = 0;
+
+    if ( !(I2C1->ISR & I2C_ISR_BUSY) )
+    {
+      i2c_tx_start();
+    }
+  }
+
+  __enable_irq();
 }
 
 void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
@@ -1131,6 +1251,59 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
     i2c_rx_cnt++;
   }
 
+  /* Transmit interrupt status: next payload byte requested by master transmitter */
+  if ( isr & I2C_ISR_TXIS )
+  {
+    if ( is_i2c_tx_send_active )
+    {
+      switch ( i2c_tx_cnt )
+      {
+        case 0:
+          I2C1->TXDR = 0x80;  /* Custom event code */
+          break;
+        case 1:
+          I2C1->TXDR = i2c_tx_send.device_id;
+          break;
+        case 2:
+          I2C1->TXDR = i2c_tx_send.status;
+          break;
+        case 3:
+          I2C1->TXDR = (uint8_t)(i2c_tx_send.duty >> 8);
+          break;
+        case 4:
+          I2C1->TXDR = (uint8_t)(i2c_tx_send.duty & 0xFF);
+          break;
+        default:
+          I2C1->TXDR = 0;
+          break;
+      }
+      i2c_tx_cnt++;
+    }
+  }
+
+  /* NACK received (e.g. no receiver acknowledged General Call) */
+  if ( isr & I2C_ISR_NACKF )
+  {
+    I2C1->ICR = I2C_ICR_NACKCF;
+    i2c_tx_retry_cnt++;
+    if ( i2c_tx_retry_cnt >= 3 )
+    {
+      /* Abort transmission after bounded retries */
+      is_i2c_tx_send_active = 0;
+      i2c_tx_cnt = 0;
+      I2C1->CR2 = 0;
+    }
+  }
+
+  /* Arbitration lost (another master is driving the bus) */
+  if ( isr & I2C_ISR_ARLO )
+  {
+    I2C1->ICR = I2C_ICR_ARLOCF;
+    I2C1->CR2 = 0;
+    i2c_tx_cnt = 0;
+    /* is_i2c_tx_send_active remains 1 to retry once winning master completes */
+  }
+
   /* Stop condition detected */
   if ( isr & I2C_ISR_STOPF )
   {
@@ -1149,12 +1322,42 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
 
     i2c_rx_cnt = 0;
     i2c_rx_valid = 0;
+
+    /* Transmitter state handling upon STOP */
+    if ( is_i2c_tx_send_active )
+    {
+      if ( i2c_tx_cnt == 5 )
+      {
+        /* Successful transmission complete */
+        is_i2c_tx_send_active = 0;
+        i2c_tx_cnt = 0;
+        i2c_tx_retry_cnt = 0;
+        I2C1->CR2 = 0;
+
+        /* If queue was filled while sending, start next transmission */
+        if ( is_i2c_tx_queue_filled )
+        {
+          i2c_tx_send = i2c_tx_queue;
+          is_i2c_tx_send_active = 1;
+          is_i2c_tx_queue_filled = 0;
+          i2c_tx_start();
+        }
+      }
+      else
+      {
+        /* Retry after arbitration loss or bounded NACK */
+        if ( i2c_tx_retry_cnt < 3 )
+        {
+          i2c_tx_start();
+        }
+      }
+    }
   }
 
-  /* Clear error flags (Bus error, Overrun error, Arbitration loss) */
-  if ( isr & (I2C_ISR_BERR | I2C_ISR_OVR | I2C_ISR_ARLO) )
+  /* Clear error flags (Bus error, Overrun error) */
+  if ( isr & (I2C_ISR_BERR | I2C_ISR_OVR) )
   {
-    I2C1->ICR = I2C_ICR_BERRCF | I2C_ICR_OVRCF | I2C_ICR_ARLOCF;
+    I2C1->ICR = I2C_ICR_BERRCF | I2C_ICR_OVRCF;
     i2c_rx_valid = 0;
     i2c_rx_cnt = 0;
   }
@@ -1236,6 +1439,20 @@ void drawDisplay(void)
   /* Separator line between status text and waveform graph */
   u8g2_DrawHLine(&u8g2, 0, 32, 128);
 
+#ifdef DISPLAY_SHOW_I2C_DEVICES
+  /* Display first two entries of i2c_device_list (Device 0 and Device 1) */
+  /* Line 4 (y=46): Device 0 status and duty */
+  u8g2_DrawStr(&u8g2, 0, 46, "0: S:");
+  u8g2_DrawStr(&u8g2, 32, 46, u8x8_u8toa(i2c_device_list[0].status, 1));
+  u8g2_DrawStr(&u8g2, 48, 46, "D:");
+  u8g2_DrawStr(&u8g2, 64, 46, u8x8_u16toa(i2c_device_list[0].duty, 4));
+
+  /* Line 5 (y=58): Device 1 status and duty */
+  u8g2_DrawStr(&u8g2, 0, 58, "1: S:");
+  u8g2_DrawStr(&u8g2, 32, 58, u8x8_u8toa(i2c_device_list[1].status, 1));
+  u8g2_DrawStr(&u8g2, 48, 58, "D:");
+  u8g2_DrawStr(&u8g2, 64, 58, u8x8_u16toa(i2c_device_list[1].duty, 4));
+#else
   /* Waveform graph: auto-scaled to sample_min..sample_max over y = 34..63 */
   uint16_t min_v = sample_min;
   uint16_t max_v = sample_max;
@@ -1256,6 +1473,7 @@ void drawDisplay(void)
     }
     u8g2_DrawPixel(&u8g2, x, y);
   }
+#endif
 
   u8g2_SendBuffer(&u8g2);
 }
