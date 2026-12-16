@@ -139,3 +139,43 @@ index into i2c_device_list and the status and duty is stored at that position
 if the <sender device id> is larger or equal to I2C_DEVICE_CNT, 
 then the message is ignored.
 
+## Transmitter
+
+The transmitter sends the data from the below i2c_tx_device_struct
+data structure, prefixed by its own device_id.
+
+```
+struct i2c_tx_device_struct
+{
+  uint8_t address; // 00 for general call
+  uint8_t device_id;  // value from the global device_id variable
+  uint8_t status; // 0=unknown, 1=empty, 2=not moving 4=forward, 5=reverse
+  uint16_t duty;
+]
+```
+
+
+The transmitter will use two buffers for this:
+
+
+```
+struct i2c_tx_device_struct i2c_tx_send;
+uint8_t is_i2c_tx_send_active;
+struct i2c_tx_device_struct i2c_tx_queue;
+uint8_t is_i2c_tx_queue_filled;
+```
+
+1. disallow interrupts (allow atomic operation)
+2.  i2c_tx_queue is updated with new data
+3. is_i2c_tx_queue_filled is set to 1  // it is ok, if the tx_queue already contains data
+4. allow interrupts
+5. in tx irq, if is_i2c_tx_send_active is not active, 
+6. copy i2c_tx_queue to i2c_tx_send
+7. set is_i2c_tx_send_active, clear is_i2c_tx_queue_filled
+8. start i2c irq based generic call transmission of i2c_tx_send 
+9. handle any errors / arbitration loss in the irq, retry as long until the payload is transmitted
+
+
+
+
+
