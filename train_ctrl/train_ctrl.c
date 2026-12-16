@@ -44,9 +44,13 @@
 
   Hardware / Pin Connections:
 
-  OLED Display (I2C):
-    SCL: PA2 (ADC1_IN2 / I2C1_SCL)
-    SDA: PA1 (ADC1_IN1 / I2C1_SDA)
+  OLED Display (Software I2C):
+    SCL: PA2 (ADC1_IN2 / Software SCL)
+    SDA: PA1 (ADC1_IN1 / Software SDA)
+
+  I2C Inter-Board Bus (Hardware I2C1):
+    SCL: PB6 (I2C1_SCL, AF6)
+    SDA: PB7 (I2C1_SDA, AF6)
 
   Varpot (Speed / Direction):
     PA0 (ADC1_IN0)
@@ -115,6 +119,15 @@ typedef enum {
 #define SECTION_TDT 4  /* Transition debounce time (TIM3 cycles) */
 #define SECTION_LDT 4  /* Load removed debounce time (TIM3 cycles) */
 
+/* I2C Multi-Device Protocol */
+#define I2C_DEVICE_CNT 16
+
+struct i2c_device_struct
+{
+  uint8_t status; /* 0=unknown, 1=empty, 2=not moving, 4=forward, 5=reverse */
+  uint16_t duty;
+};
+
 
 /* ========================================================================= */
 /* forward declarations                                                      */
@@ -145,6 +158,9 @@ void process_transition_probe(void);
 void process_load_probe(void);
 void process_section_state_machine(void);
 void process_mode_update(void);
+
+void i2c_receiver_init(void);
+void I2C1_IRQHandler(void);
 
 void SysTick_Handler(void);
 void EXTI4_15_IRQHandler(void);
@@ -220,6 +236,10 @@ volatile section_state_t section_state = SECTION_STATE_EMPTY;
 /* Track Section State Machine debounce counter (D) */
 /* Written: section_state_machine_init(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
 volatile uint16_t section_debounce_cnt = 0;
+
+/* Remote I2C device status table */
+/* Written: i2c_receiver_init(), I2C1_IRQHandler() | Read: application */
+volatile struct i2c_device_struct i2c_device_list[I2C_DEVICE_CNT];
 
 /* DMA transfer interrupt counter */
 /* Written: DMA1_Channel1_IRQHandler() | Read: (none, debug) */
@@ -775,7 +795,7 @@ void process_load_probe(void)
   }
 
   is_load_last_cycle = load_exceeded ? 1 : 0;
-  is_load_seen = is_load_last_cycle;
+  is_load_seen = load_exceeded;
 }
 
 /*
@@ -1014,6 +1034,134 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
 
 
 /* ========================================================================= */
+/* i2c receiver                                                              */
+/* ========================================================================= */
+
+void i2c_receiver_init(void)
+{
+  /* Clear remote device status table */
+  for ( uint8_t i = 0; i < I2C_DEVICE_CNT; i++ )
+  {
+    i2c_device_list[i].status = 0;
+    i2c_device_list[i].duty = 0;
+  }
+
+  /* Enable clocks for I2C1 and GPIOB */
+  RCC->APBENR1 |= RCC_APBENR1_I2C1EN;
+  RCC->IOPENR |= RCC_IOPENR_GPIOBEN;
+  __NOP();
+  __NOP();
+
+  /* Configure PB6 (I2C1_SCL) and PB7 (I2C1_SDA) */
+  /* Alternate Function mode (10) */
+  GPIOB->MODER &= ~(GPIO_MODER_MODE6 | GPIO_MODER_MODE7);
+  GPIOB->MODER |= GPIO_MODER_MODE6_1 | GPIO_MODER_MODE7_1;
+
+  /* Open-Drain output type */
+  GPIOB->OTYPER |= GPIO_OTYPER_OT6 | GPIO_OTYPER_OT7;
+
+  /* High speed */
+  GPIOB->OSPEEDR |= GPIO_OSPEEDR_OSPEED6 | GPIO_OSPEEDR_OSPEED7;
+
+  /* Pull-up enabled */
+  GPIOB->PUPDR &= ~(GPIO_PUPDR_PUPD6 | GPIO_PUPDR_PUPD7);
+  GPIOB->PUPDR |= GPIO_PUPDR_PUPD6_0 | GPIO_PUPDR_PUPD7_0;
+
+  /* AF6 (I2C1) on PB6 and PB7 */
+  GPIOB->AFR[0] &= ~((0xfUL << (6 * 4)) | (0xfUL << (7 * 4)));
+  GPIOB->AFR[0] |= (6UL << (6 * 4)) | (6UL << (7 * 4));
+
+  /* Configure I2C1 */
+  I2C1->CR1 &= ~I2C_CR1_PE;
+
+  /* 100 kHz timing at 64 MHz SYSCLK: PRESC=15, SCLDEL=4, SDADEL=2, SCLH=19, SCLL=19 */
+  I2C1->TIMINGR = 0xF0421313;
+
+  /* Enable General Call addressing (address 0x00) */
+  I2C1->CR1 |= I2C_CR1_GCEN;
+
+  /* Disable clock stretching (NOSTRETCH = 1) */
+  I2C1->CR1 |= I2C_CR1_NOSTRETCH;
+
+  /* Enable interrupts: RXNE, ADDR, STOP, ERR */
+  I2C1->CR1 |= I2C_CR1_RXIE | I2C_CR1_ADDRIE | I2C_CR1_STOPIE | I2C_CR1_ERRIE;
+
+  /* Enable peripheral */
+  I2C1->CR1 |= I2C_CR1_PE;
+
+  /* Configure NVIC for I2C1 interrupt */
+  NVIC_SetPriority(I2C1_IRQn, 1);
+  NVIC_EnableIRQ(I2C1_IRQn);
+}
+
+void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
+{
+  static uint8_t i2c_rx_buf[8];
+  static uint8_t i2c_rx_cnt = 0;
+  static uint8_t i2c_rx_valid = 0;
+
+  uint32_t isr = I2C1->ISR;
+
+  /* Address matched (General Call or assigned address) */
+  if ( isr & I2C_ISR_ADDR )
+  {
+    I2C1->ICR = I2C_ICR_ADDRCF;
+    i2c_rx_cnt = 0;
+    i2c_rx_valid = 1;
+  }
+
+  /* Receive buffer not empty: read byte without stretching clock */
+  if ( isr & I2C_ISR_RXNE )
+  {
+    uint8_t b = (uint8_t)I2C1->RXDR;
+
+    /* First payload byte must be event code 0x80; otherwise reject the message */
+    if ( i2c_rx_cnt == 0 )
+    {
+      if ( b != 0x80 )
+      {
+        i2c_rx_valid = 0;
+      }
+    }
+
+    if ( i2c_rx_cnt < sizeof(i2c_rx_buf) )
+    {
+      i2c_rx_buf[i2c_rx_cnt] = b;
+    }
+    i2c_rx_cnt++;
+  }
+
+  /* Stop condition detected */
+  if ( isr & I2C_ISR_STOPF )
+  {
+    I2C1->ICR = I2C_ICR_STOPCF;
+
+    /* Valid message has 0x80 event code and exactly 5 data bytes */
+    if ( i2c_rx_valid && i2c_rx_cnt == 5 )
+    {
+      uint8_t sender_id = i2c_rx_buf[1];
+      if ( sender_id < I2C_DEVICE_CNT )
+      {
+        i2c_device_list[sender_id].status = i2c_rx_buf[2];
+        i2c_device_list[sender_id].duty = ((uint16_t)i2c_rx_buf[3] << 8) | (uint16_t)i2c_rx_buf[4];
+      }
+    }
+
+    i2c_rx_cnt = 0;
+    i2c_rx_valid = 0;
+  }
+
+  /* Clear error flags (Bus error, Overrun error, Arbitration loss) */
+  if ( isr & (I2C_ISR_BERR | I2C_ISR_OVR | I2C_ISR_ARLO) )
+  {
+    I2C1->ICR = I2C_ICR_BERRCF | I2C_ICR_OVRCF | I2C_ICR_ARLOCF;
+    i2c_rx_valid = 0;
+    i2c_rx_cnt = 0;
+  }
+}
+
+
+/* ========================================================================= */
 /* OLED output including display util functions like U32ToHex                */
 /* ========================================================================= */
 
@@ -1136,6 +1284,7 @@ int main(void)
   local_adc_init();
   initDisplay();
   section_state_machine_init();
+  i2c_receiver_init();
 
   /* Initial read so varpot and refint have valid values before first TIM3 period */
   varpot = local_adc_get_value(0);
