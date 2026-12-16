@@ -257,6 +257,10 @@ volatile uint16_t varpot = 0;
 /* Written: DMA1_Channel1_IRQHandler() | Read: drawDisplay() */
 volatile uint16_t refint = 0;
 
+/* Device ID set during build/flash (from device_id.c) */
+/* Read: drawDisplay() */
+extern uint8_t device_id;
+
 
 /* ========================================================================= */
 /* init code                                                                 */
@@ -1049,21 +1053,15 @@ void drawDisplay(void)
   u8g2_SetFont(&u8g2, u8g2_font_6x12_tf);
   u8g2_ClearBuffer(&u8g2);
 
-  /* Line 1: PA0 (Varpot), State (F/R/C), Duty, simplified tTlL flags */
+  /* Line 1: Device ID in upper left corner, PA0 (Varpot), State (F/R/C), Duty */
   char state_str[2] = {driver_mode_current_char, 0};
-  char flags_str[5] = {
-    is_transition_last_cycle ? 't' : ' ',
-    is_transition_seen ? 'T' : ' ',
-    is_load_last_cycle ? 'l' : ' ',
-    is_load_seen ? 'L' : ' ',
-    0
-  };
-  u8g2_DrawStr(&u8g2, 0, 10, "P0:");
-  u8g2_DrawStr(&u8g2, 18, 10, u8x8_u16toa(varpot, 4));
-  u8g2_DrawStr(&u8g2, 44, 10, state_str);
-  u8g2_DrawStr(&u8g2, 54, 10, "D:");
-  u8g2_DrawStr(&u8g2, 66, 10, u8x8_u16toa(tim3_duty, 4));
-  u8g2_DrawStr(&u8g2, 96, 10, flags_str);
+  u8g2_DrawStr(&u8g2, 0, 10, u8x8_u8toa(device_id, 1));
+  u8g2_DrawStr(&u8g2, 8, 10, ":");
+  u8g2_DrawStr(&u8g2, 16, 10, "P0:");
+  u8g2_DrawStr(&u8g2, 34, 10, u8x8_u16toa(varpot, 4));
+  u8g2_DrawStr(&u8g2, 64, 10, state_str);
+  u8g2_DrawStr(&u8g2, 74, 10, "D:");
+  u8g2_DrawStr(&u8g2, 86, 10, u8x8_u16toa(tim3_duty, 4));
 
   /* Line 2: Supply voltage, Sample min and max */
   u8g2_DrawStr(&u8g2, 0, 20, "V:");
@@ -1073,11 +1071,19 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 86, 20, "M:");
   u8g2_DrawStr(&u8g2, 98, 20, u8x8_u16toa(sample_max, 4));
 
-  /* Line 3: Track Section State Machine state and debounce counter */
+  /* Line 3: Track Section State Machine state, debounce counter, and probe flags */
+  char flags_str[5] = {
+    is_transition_last_cycle ? 't' : ' ',
+    is_transition_seen ? 'T' : ' ',
+    is_load_last_cycle ? 'l' : ' ',
+    is_load_seen ? 'L' : ' ',
+    0
+  };
   u8g2_DrawStr(&u8g2, 0, 30, "S:");
-  u8g2_DrawStr(&u8g2, 14, 30, get_section_state_name(section_state));
-  u8g2_DrawStr(&u8g2, 80, 30, "D:");
-  u8g2_DrawStr(&u8g2, 94, 30, u8x8_u16toa(section_debounce_cnt, 2));
+  u8g2_DrawStr(&u8g2, 12, 30, get_section_state_name(section_state));
+  u8g2_DrawStr(&u8g2, 66, 30, "D:");
+  u8g2_DrawStr(&u8g2, 78, 30, u8x8_u16toa(section_debounce_cnt, 2));
+  u8g2_DrawStr(&u8g2, 96, 30, flags_str);
 
   /* Separator line between status text and waveform graph */
   u8g2_DrawHLine(&u8g2, 0, 32, 128);

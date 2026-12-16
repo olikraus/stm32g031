@@ -89,3 +89,53 @@ TIM3 must be in "Drive" mode.
 TIM3 must be in "Coast with transition and load probe" mode.
 
 Without condition, goto SECTION_STATE_EMPTY.
+
+
+# I2C Message
+
+## Concept
+
+Each device knows the status of all other devices.
+Any change in duty orr status will be sent out as
+a generic call to all other devices.
+
+The devices recevie the general call and update their internal
+device array.
+
+## Payload
+
+```
+Start condition
+0x00 (general call address, write)
+0x80 (a custom even code)
+<sender device id> (0..15)
+<status> (0=unknown, 1=empty, 2=not moving 4=forward, 5=reverse)
+<duty high>
+<duty low>
+Stop condition
+```
+
+## Receiver
+
+The receiver  stores the received payload in an device array:
+
+```
+struct i2c_device_struct
+{
+  uint8_t status; // 0=unknown, 1=empty, 2=not moving 4=forward, 5=reverse
+  uint16_t duty;
+]
+```
+
+The array will be defined as
+```
+#define I2C_DEVICE_CNT 16
+struct i2c_device_struct i2c_device_list[I2C_DEVICE_CNT];
+```
+
+Once the payload is recevied, then the <sender device id> is an
+index into i2c_device_list and the status and duty is stored at that position
+
+if the <sender device id> is larger or equal to I2C_DEVICE_CNT, 
+then the message is ignored.
+
