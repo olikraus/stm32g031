@@ -26,8 +26,9 @@ sequence is:
 
 ## Constants
 
- - transition debounce time, TDT = 4 (TIM3 cycles)
- - load removed debounce time, LDT = 4 (TIM3 cycles)
+ - transition debounce time, TDT = 6 (TIM3 cycles)
+ - load removed debounce time, LDT = 70 (TIM3 cycles)
+ - not-empty debounce time, NEDT = 16 (TIM3 cycles)
 
 ## Output
 
@@ -45,7 +46,7 @@ TIM3 modes:
 TIM3 mode: "Coast with transition and load probe"
  
  - if T==1, goto SECTION_STATE_TRANSITION_WAIT, change TIM3 mode to "Coast with transition probe"
- - if L ==1 && T==0, goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
+ - if L == 1 && T == 0, goto SECTION_STATE_NOT_EMPTY_DEBOUNCE, assign NEDT to D, keep TIM3 mode "Coast with transition and load probe"
  - if T==0 && L==0, stay in same state
 
 ## SECTION_STATE_TRANSITION_WAIT
@@ -61,7 +62,15 @@ TIM3 must be in "Coast with transition probe" mode
 
  - if T==1, goto SECTION_STATE_TRANSITION_WAIT
  - if T==0 && D > 0, stay in same state, decrement D
- - if T==0 && D==0, goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
+ - if T==0 && D==0, perform neighbor train ID takeover (`find_neighbor_section_id()`) or fallback create new train ID (`train_max_id++; train_id = train_max_id`), goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
+
+## SECTION_STATE_NOT_EMPTY_DEBOUNCE
+
+TIM3 must be in "Coast with transition probe" mode
+
+ - if T==1, goto SECTION_STATE_TRANSITION_WAIT
+ - if T==0 && D > 0, stay in same state, decrement D
+ - if T==0 && D==0, create new train ID (`train_max_id++; train_id = train_max_id`), goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
 
 ## SECTION_STATE_PREPARE_DRIVE
 
@@ -88,7 +97,7 @@ TIM3 must be in "Drive" mode.
 
 TIM3 must be in "Coast with transition and load probe" mode.
 
-Without condition, goto SECTION_STATE_EMPTY.
+Without condition, goto SECTION_STATE_EMPTY. Increments `section_state_entry_enter_cnt`.
 
 
 # I2C Message
@@ -142,49 +151,9 @@ index into `i2c_section_list`, and status, duty, and `train_id` are stored at th
 If the `<sender section id>` is larger or equal to `I2C_SECTION_CNT`, 
 then the message is ignored.
 
-## Transmitter
-
-The transmitter sends the data from the below `i2c_tx_section_struct`
-data structure, prefixed by its own `section_id` (assigned from the global `device_id` variable) and `train_id`.
+## Track Transition Topology
 
 ```
-struct i2c_tx_section_struct
-{
-  uint8_t address;    // 0x00 for general call
-  uint8_t section_id; // value from the global device_id variable
-  uint8_t status;     // 0=unknown, 1=empty, 2=not moving 4=forward, 5=reverse
-  uint16_t duty;
-  uint16_t train_id;
-};
-```
-
-
-The transmitter will use two buffers for this:
-
-
-```
-struct i2c_tx_section_struct i2c_tx_send;
-uint8_t is_i2c_tx_send_active;
-struct i2c_tx_section_struct i2c_tx_queue;
-uint8_t is_i2c_tx_queue_filled;
-```
-
-1. i2c_store_section_status is called for local section
-2. disallow interrupts (allow atomic operation)
-3. i2c_tx_queue is updated with new data
-4. is_i2c_tx_queue_filled is set to 1  // it is ok, if the tx_queue already contains data
-5. allow interrupts
-6. in tx irq, if is_i2c_tx_send_active is not active, 
-7. copy i2c_tx_queue to i2c_tx_send
-8. set is_i2c_tx_send_active, clear is_i2c_tx_queue_filled
-9. start i2c irq based general call transmission of i2c_tx_send 
-10. handle any errors / arbitration loss in the irq, retry as long until the payload is transmitted
-
-# Track Topology
-
-Each section defines its track connectivity using `section_transition_struct`:
-
-```c
 #define TRANSITIONS_PER_IO_CNT 2
 struct section_transition_struct
 {
@@ -193,13 +162,9 @@ struct section_transition_struct
 };
 ```
 
-- **Transition ID 0** is reserved and used as an illegal / no transition marker.
-- The `out` port of a section transition is used by a train moving in forward mode.
-- Transition matching allows a section entering a transition wait (`SECTION_STATE_EMPTY` -> `SECTION_STATE_TRANSITION_WAIT`) to discover which neighboring section a train is coming from by matching local `in` transitions against neighboring `out` transitions (`tin == tout`). If a neighboring active section has a valid `train_id`, it is inherited. If no neighbor train ID is found, a new train ID is created (`train_max_id++; train_id = train_max_id;`).
-- When a train is placed directly onto a section without a transition (`SECTION_STATE_EMPTY` -> `SECTION_STATE_PREPARE_DRIVE`), a new train ID is created.
-- When a section returns to empty (`SECTION_STATE_DRIVE_DEBOUNCE` -> `SECTION_STATE_PREPARE_EMPTY`), `train_id` is cleared to `0`.
+`find_neighbor_section_id()` searches through neighboring section in/out transition lists to resolve train handoffs when entering transition debounce states.
 
-
-
-
-
+## OLED Display Metrics
+- **Line 2 (`N:`)**: Last neighbor section found (`last_neighbor_found`).
+- **Line 4 (`0:S:...`)**: Section 0 status, duty, lowest 2 digits of `train_id`, and lowest 3 digits of `section_state_entry_enter_cnt`.
+- **Line 5 (`1:S:...`)**: Section 1 status, duty, lowest 2 digits of `train_id`, and lowest 3 digits of `i2c_rx_cnt`.

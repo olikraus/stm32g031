@@ -91,8 +91,8 @@
 
 #define PROBE_STATE_TRANSITION 0
 #define PROBE_STATE_LOAD 1
-#define TRANSITION_THRESHOLD 410
-#define LOAD_THRESHOLD 410
+#define TRANSITION_THRESHOLD 90
+#define LOAD_THRESHOLD 300
 
 #define ADC_SAMPLE_CNT 128
 #define LOW_PASS_BITS 8
@@ -110,14 +110,16 @@ typedef enum {
   SECTION_STATE_EMPTY = 0,
   SECTION_STATE_TRANSITION_WAIT,
   SECTION_STATE_TRANSITION_DEBOUNCE,
+  SECTION_STATE_NOT_EMPTY_DEBOUNCE,
   SECTION_STATE_PREPARE_DRIVE,
   SECTION_STATE_DRIVE,
   SECTION_STATE_DRIVE_DEBOUNCE,
   SECTION_STATE_PREPARE_EMPTY
 } section_state_t;
 
-#define SECTION_TDT 4  /* Transition debounce time (TIM3 cycles) */
-#define SECTION_LDT 4  /* Load removed debounce time (TIM3 cycles) */
+#define SECTION_TDT 6    /* Transition debounce time (TIM3 cycles) */
+#define SECTION_LDT 70   /* Load removed debounce time (TIM3 cycles) */
+#define SECTION_NEDT 16  /* Not-empty debounce time (TIM3 cycles) */
 
 /* I2C Multi-Section Protocol */
 #define I2C_SECTION_CNT 16
@@ -276,11 +278,15 @@ struct section_transition_struct
   uint8_t out[TRANSITIONS_PER_IO_CNT];
 };
 
-#define SECTION_TRANSITION_CNT 2
+#define SECTION_TRANSITION_CNT I2C_SECTION_CNT
 struct section_transition_struct section_transition_list[SECTION_TRANSITION_CNT] = {
   { {1, 0}, {2, 0} },
   { {2, 0}, {1, 0} }
 };
+
+/* Last neighbor section found by find_neighbor_section_id() */
+/* Written: find_neighbor_section_id() | Read: drawDisplay() */
+volatile int16_t last_neighbor_found = -1;
 
 /* I2C Transmitter Buffers and Flags */
 /* Written: i2c_tx_queue_from_section_state(), I2C1_IRQHandler() | Read: I2C1_IRQHandler(), i2c_tx_queue_from_section_state() */
@@ -294,6 +300,10 @@ volatile uint8_t i2c_tx_retry_cnt = 0;
 /* Written: I2C1_IRQHandler() | Read: I2C1_IRQHandler(), drawDisplay() */
 volatile uint32_t i2c_rx_cnt = 0;
 volatile uint32_t i2c_tx_cnt = 0;
+
+/* Counter for entering SECTION_STATE_EMPTY from PREPARE_EMPTY */
+/* Written: process_section_state_machine() | Read: drawDisplay() */
+volatile uint32_t section_state_entry_enter_cnt = 0;
 
 /* DMA transfer interrupt counter */
 /* Written: DMA1_Channel1_IRQHandler() | Read: (none, debug) */
@@ -875,28 +885,12 @@ void process_section_state_machine(void)
     case SECTION_STATE_EMPTY:
       if ( t == 1 )
       {
-        int16_t neighbor_sec = find_neighbor_section_id();
-        if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT )
-        {
-          train_id = i2c_section_list[neighbor_sec].train_id;
-        }
-        else
-        {
-          train_id = 0;
-        }
-
-        if ( train_id == 0 )
-        {
-          train_max_id++;
-          train_id = train_max_id;
-        }
         section_state = SECTION_STATE_TRANSITION_WAIT;
       }
       else if ( l == 1 && t == 0 )
       {
-        train_max_id++;
-        train_id = train_max_id;
-        section_state = SECTION_STATE_PREPARE_DRIVE;
+        section_debounce_cnt = SECTION_NEDT;
+        section_state = SECTION_STATE_NOT_EMPTY_DEBOUNCE;
       }
       break;
 
@@ -921,6 +915,41 @@ void process_section_state_machine(void)
         }
         if ( section_debounce_cnt == 0 )
         {
+          int16_t neighbor_sec = find_neighbor_section_id();
+          if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT )
+          {
+            train_id = i2c_section_list[neighbor_sec].train_id;
+          }
+          else
+          {
+            train_id = 0;
+          }
+
+          if ( train_id == 0 )
+          {
+            train_max_id++;
+            train_id = train_max_id;
+          }
+          section_state = SECTION_STATE_PREPARE_DRIVE;
+        }
+      }
+      break;
+
+    case SECTION_STATE_NOT_EMPTY_DEBOUNCE:
+      if ( t == 1 )
+      {
+        section_state = SECTION_STATE_TRANSITION_WAIT;
+      }
+      else if ( t == 0 )
+      {
+        if ( section_debounce_cnt > 0 )
+        {
+          section_debounce_cnt--;
+        }
+        if ( section_debounce_cnt == 0 )
+        {
+          train_max_id++;
+          train_id = train_max_id;
           section_state = SECTION_STATE_PREPARE_DRIVE;
         }
       }
@@ -961,6 +990,7 @@ void process_section_state_machine(void)
       is_transition_seen = 0;
       is_load_seen = 0;
       train_id = 0;
+      section_state_entry_enter_cnt++;
       section_state = SECTION_STATE_EMPTY;
       break;
 
@@ -980,6 +1010,7 @@ void process_section_state_machine(void)
 
     case SECTION_STATE_TRANSITION_WAIT:
     case SECTION_STATE_TRANSITION_DEBOUNCE:
+    case SECTION_STATE_NOT_EMPTY_DEBOUNCE:
       driver_mode_requested_char = 'C';
       break;
 
@@ -1106,7 +1137,7 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   }
   else
   {
-    varpot = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 11);
+    varpot = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 5);
     refint = adc_slow_values[1];
 
     process_section_state_machine();
@@ -1203,8 +1234,16 @@ void i2c_store_section_status(uint8_t sec_id, uint8_t status, uint16_t duty, uin
 */
 int16_t find_neighbor_section_id(void)
 {
+  int16_t result = -1;
+
+  if ( device_id >= SECTION_TRANSITION_CNT )
+  {
+    last_neighbor_found = -1;
+    return -1;
+  }
+
   /* Search forward/neighbor matching out-transitions of other sections with in-transitions of current section */
-  for ( uint8_t sec_id = 0; sec_id < I2C_SECTION_CNT; sec_id++ )
+  for ( uint8_t sec_id = 0; sec_id < SECTION_TRANSITION_CNT; sec_id++ )
   {
     if ( sec_id == device_id ) continue;
 
@@ -1220,7 +1259,9 @@ int16_t find_neighbor_section_id(void)
         {
           if ( i2c_section_list[sec_id].status != I2C_STATUS_EMPTY && i2c_section_list[sec_id].train_id != 0 )
           {
-            return (int16_t)sec_id;
+            result = (int16_t)sec_id;
+            last_neighbor_found = result;
+            return result;
           }
         }
       }
@@ -1228,7 +1269,7 @@ int16_t find_neighbor_section_id(void)
   }
 
   /* Fallback / reverse search: match neighbor in-transitions with current section out-transitions */
-  for ( uint8_t sec_id = 0; sec_id < I2C_SECTION_CNT; sec_id++ )
+  for ( uint8_t sec_id = 0; sec_id < SECTION_TRANSITION_CNT; sec_id++ )
   {
     if ( sec_id == device_id ) continue;
 
@@ -1244,13 +1285,16 @@ int16_t find_neighbor_section_id(void)
         {
           if ( i2c_section_list[sec_id].status != I2C_STATUS_EMPTY && i2c_section_list[sec_id].train_id != 0 )
           {
-            return (int16_t)sec_id;
+            result = (int16_t)sec_id;
+            last_neighbor_found = result;
+            return result;
           }
         }
       }
     }
   }
 
+  last_neighbor_found = -1;
   return -1;
 }
 
@@ -1285,6 +1329,7 @@ void i2c_tx_queue_from_section_state(void)
     case SECTION_STATE_PREPARE_EMPTY:
     case SECTION_STATE_TRANSITION_WAIT:
     case SECTION_STATE_TRANSITION_DEBOUNCE:
+    case SECTION_STATE_NOT_EMPTY_DEBOUNCE:
       status = I2C_STATUS_EMPTY;
       duty = 0;
       break;
@@ -1518,6 +1563,7 @@ const char *get_section_state_name(section_state_t state)
     case SECTION_STATE_EMPTY: return "EMPTY";
     case SECTION_STATE_TRANSITION_WAIT: return "TR_WAIT";
     case SECTION_STATE_TRANSITION_DEBOUNCE: return "TR_DBNC";
+    case SECTION_STATE_NOT_EMPTY_DEBOUNCE: return "NE_DBNC";
     case SECTION_STATE_PREPARE_DRIVE: return "PREP_DRV";
     case SECTION_STATE_DRIVE: return "DRIVE";
     case SECTION_STATE_DRIVE_DEBOUNCE: return "DR_DBNC";
@@ -1528,8 +1574,6 @@ const char *get_section_state_name(section_state_t state)
 
 void drawDisplay(void)
 {
-  uint16_t supply = refint > 0 ? (4095UL*1212UL)/refint : 0;
-
   u8g2_SetFont(&u8g2, u8g2_font_6x12_tf);
   u8g2_ClearBuffer(&u8g2);
 
@@ -1543,11 +1587,18 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 74, 10, "D:");
   u8g2_DrawStr(&u8g2, 86, 10, u8x8_u16toa(tim3_duty, 4));
 
-  /* Line 2: Supply voltage, Sample min and max */
-  u8g2_DrawStr(&u8g2, 0, 20, "V:");
-  u8g2_DrawStr(&u8g2, 14, 20, u8x8_u16toa(supply, 4));
-  u8g2_DrawStr(&u8g2, 44, 20, "m:");
-  u8g2_DrawStr(&u8g2, 56, 20, u8x8_u16toa(sample_min, 4));
+  /* Line 2: Last neighbor section found, Sample min and max */
+  u8g2_DrawStr(&u8g2, 0, 20, "N:");
+  if ( last_neighbor_found >= 0 )
+  {
+    u8g2_DrawStr(&u8g2, 14, 20, u8x8_u8toa((uint8_t)last_neighbor_found, 2));
+  }
+  else
+  {
+    u8g2_DrawStr(&u8g2, 14, 20, "--");
+  }
+  u8g2_DrawStr(&u8g2, 38, 20, "m:");
+  u8g2_DrawStr(&u8g2, 50, 20, u8x8_u16toa(sample_min, 4));
   u8g2_DrawStr(&u8g2, 86, 20, "M:");
   u8g2_DrawStr(&u8g2, 98, 20, u8x8_u16toa(sample_max, 4));
 
@@ -1569,14 +1620,15 @@ void drawDisplay(void)
   u8g2_DrawHLine(&u8g2, 0, 32, 128);
 
 #ifdef DISPLAY_SHOW_I2C_SECTIONS
-  /* Display first two entries of i2c_section_list (Section 0 and Section 1) plus lowest 3 digits of rx_cnt */
-  /* Line 4 (y=46): Section 0 status, duty, and train_id (least two digits) */
+  /* Display first two entries of i2c_section_list (Section 0 and Section 1) plus lowest 3 digits of rx_cnt and section_state_entry_enter_cnt */
+  /* Line 4 (y=46): Section 0 status, duty, train_id (least two digits), and ENTRY count (lowest 3 digits) */
   u8g2_DrawStr(&u8g2, 0, 46, "0:S:");
   u8g2_DrawStr(&u8g2, 24, 46, u8x8_u8toa(i2c_section_list[0].status, 1));
   u8g2_DrawStr(&u8g2, 36, 46, "D:");
   u8g2_DrawStr(&u8g2, 50, 46, u8x8_u16toa(i2c_section_list[0].duty, 4));
   u8g2_DrawStr(&u8g2, 80, 46, "T:");
   u8g2_DrawStr(&u8g2, 92, 46, u8x8_u16toa((uint16_t)(i2c_section_list[0].train_id % 100), 2));
+  u8g2_DrawStr(&u8g2, 110, 46, u8x8_u16toa((uint16_t)(section_state_entry_enter_cnt % 1000), 3));
 
   /* Line 5 (y=58): Section 1 status, duty, train_id (least two digits), + RX count (lowest 3 digits) */
   u8g2_DrawStr(&u8g2, 0, 58, "1:S:");
