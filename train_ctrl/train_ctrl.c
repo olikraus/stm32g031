@@ -119,8 +119,8 @@ typedef enum {
 #define SECTION_TDT 4  /* Transition debounce time (TIM3 cycles) */
 #define SECTION_LDT 4  /* Load removed debounce time (TIM3 cycles) */
 
-/* I2C Multi-Device Protocol */
-#define I2C_DEVICE_CNT 16
+/* I2C Multi-Section Protocol */
+#define I2C_SECTION_CNT 16
 
 /* I2C Status Constants */
 #define I2C_STATUS_UNKNOWN    0
@@ -129,22 +129,24 @@ typedef enum {
 #define I2C_STATUS_FORWARD    4
 #define I2C_STATUS_REVERSE    5
 
-struct i2c_device_struct
+struct i2c_section_struct
 {
-  uint8_t status; /* 0=unknown, 1=empty, 2=not moving, 4=forward, 5=reverse */
+  uint8_t status;   /* 0=unknown, 1=empty, 2=not moving, 4=forward, 5=reverse */
   uint16_t duty;
+  uint16_t train_id;
 };
 
-struct i2c_tx_device_struct
+struct i2c_tx_section_struct
 {
   uint8_t address;    /* 0x00 for general call */
-  uint8_t device_id;  /* value from the global device_id variable */
+  uint8_t section_id; /* value from the global device_id variable */
   uint8_t status;     /* 0=unknown, 1=empty, 2=not moving, 4=forward, 5=reverse */
   uint16_t duty;
+  uint16_t train_id;
 };
 
-/* Display configuration: uncomment to show I2C device status instead of ADC waveform */
-#define DISPLAY_SHOW_I2C_DEVICES
+/* Display configuration: uncomment to show I2C section status instead of ADC waveform */
+#define DISPLAY_SHOW_I2C_SECTIONS
 
 
 /* ========================================================================= */
@@ -180,6 +182,7 @@ void process_mode_update(void);
 void i2c_receiver_init(void);
 void i2c_tx_start(void);
 void i2c_tx_queue_from_section_state(void);
+int16_t find_neighbor_section_id(void);
 void I2C1_IRQHandler(void);
 
 void SysTick_Handler(void);
@@ -257,17 +260,40 @@ volatile section_state_t section_state = SECTION_STATE_EMPTY;
 /* Written: section_state_machine_init(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
 volatile uint16_t section_debounce_cnt = 0;
 
-/* Remote I2C device status table */
+/* Remote I2C section status table */
 /* Written: i2c_receiver_init(), I2C1_IRQHandler() | Read: application, drawDisplay() */
-volatile struct i2c_device_struct i2c_device_list[I2C_DEVICE_CNT];
+volatile struct i2c_section_struct i2c_section_list[I2C_SECTION_CNT];
+
+/* Global Train Tracking Variables */
+volatile uint16_t train_id = 0;
+volatile uint16_t train_max_id = 0;
+
+/* Track Transition Topology */
+#define TRANSITIONS_PER_IO_CNT 2
+struct section_transition_struct
+{
+  uint8_t in[TRANSITIONS_PER_IO_CNT];
+  uint8_t out[TRANSITIONS_PER_IO_CNT];
+};
+
+#define SECTION_TRANSITION_CNT 2
+struct section_transition_struct section_transition_list[SECTION_TRANSITION_CNT] = {
+  { {1, 0}, {2, 0} },
+  { {2, 0}, {1, 0} }
+};
 
 /* I2C Transmitter Buffers and Flags */
 /* Written: i2c_tx_queue_from_section_state(), I2C1_IRQHandler() | Read: I2C1_IRQHandler(), i2c_tx_queue_from_section_state() */
-volatile struct i2c_tx_device_struct i2c_tx_send;
+volatile struct i2c_tx_section_struct i2c_tx_send;
 volatile uint8_t is_i2c_tx_send_active = 0;
-volatile struct i2c_tx_device_struct i2c_tx_queue;
+volatile struct i2c_tx_section_struct i2c_tx_queue;
 volatile uint8_t is_i2c_tx_queue_filled = 0;
 volatile uint8_t i2c_tx_retry_cnt = 0;
+
+/* Global I2C transmission and reception counters */
+/* Written: I2C1_IRQHandler() | Read: I2C1_IRQHandler(), drawDisplay() */
+volatile uint32_t i2c_rx_cnt = 0;
+volatile uint32_t i2c_tx_cnt = 0;
 
 /* DMA transfer interrupt counter */
 /* Written: DMA1_Channel1_IRQHandler() | Read: (none, debug) */
@@ -849,10 +875,27 @@ void process_section_state_machine(void)
     case SECTION_STATE_EMPTY:
       if ( t == 1 )
       {
+        int16_t neighbor_sec = find_neighbor_section_id();
+        if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT )
+        {
+          train_id = i2c_section_list[neighbor_sec].train_id;
+        }
+        else
+        {
+          train_id = 0;
+        }
+
+        if ( train_id == 0 )
+        {
+          train_max_id++;
+          train_id = train_max_id;
+        }
         section_state = SECTION_STATE_TRANSITION_WAIT;
       }
       else if ( l == 1 && t == 0 )
       {
+        train_max_id++;
+        train_id = train_max_id;
         section_state = SECTION_STATE_PREPARE_DRIVE;
       }
       break;
@@ -917,6 +960,7 @@ void process_section_state_machine(void)
     case SECTION_STATE_PREPARE_EMPTY:
       is_transition_seen = 0;
       is_load_seen = 0;
+      train_id = 0;
       section_state = SECTION_STATE_EMPTY;
       break;
 
@@ -1079,11 +1123,11 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
 
 void i2c_receiver_init(void)
 {
-  /* Clear remote device status table */
-  for ( uint8_t i = 0; i < I2C_DEVICE_CNT; i++ )
+  /* Clear remote section status table */
+  for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
   {
-    i2c_device_list[i].status = I2C_STATUS_UNKNOWN;
-    i2c_device_list[i].duty = 0;
+    i2c_section_list[i].status = I2C_STATUS_UNKNOWN;
+    i2c_section_list[i].duty = 0;
   }
 
   /* Enable clocks for I2C1 and GPIOB */
@@ -1135,20 +1179,95 @@ void i2c_receiver_init(void)
 }
 
 
+/*
+  Store section status, duty, and train_id into i2c_section_list if section_id is valid,
+  and update train_max_id if received train_id is higher.
+*/
+void i2c_store_section_status(uint8_t sec_id, uint8_t status, uint16_t duty, uint16_t tid)
+{
+  if ( sec_id < I2C_SECTION_CNT )
+  {
+    i2c_section_list[sec_id].status = status;
+    i2c_section_list[sec_id].duty = duty;
+    i2c_section_list[sec_id].train_id = tid;
+    if ( tid > train_max_id )
+    {
+      train_max_id = tid;
+    }
+  }
+}
+
+/*
+  Find neighboring section index using transition matching topology.
+  Returns section index (0..15) or -1 if no neighbor section found.
+*/
+int16_t find_neighbor_section_id(void)
+{
+  /* Search forward/neighbor matching out-transitions of other sections with in-transitions of current section */
+  for ( uint8_t sec_id = 0; sec_id < I2C_SECTION_CNT; sec_id++ )
+  {
+    if ( sec_id == device_id ) continue;
+
+    for ( uint8_t j = 0; j < TRANSITIONS_PER_IO_CNT; j++ )
+    {
+      uint8_t tout = section_transition_list[sec_id].out[j];
+      if ( tout == 0 ) continue;
+
+      for ( uint8_t i = 0; i < TRANSITIONS_PER_IO_CNT; i++ )
+      {
+        uint8_t tin = section_transition_list[device_id].in[i];
+        if ( tin != 0 && tin == tout )
+        {
+          if ( i2c_section_list[sec_id].status != I2C_STATUS_EMPTY && i2c_section_list[sec_id].train_id != 0 )
+          {
+            return (int16_t)sec_id;
+          }
+        }
+      }
+    }
+  }
+
+  /* Fallback / reverse search: match neighbor in-transitions with current section out-transitions */
+  for ( uint8_t sec_id = 0; sec_id < I2C_SECTION_CNT; sec_id++ )
+  {
+    if ( sec_id == device_id ) continue;
+
+    for ( uint8_t j = 0; j < TRANSITIONS_PER_IO_CNT; j++ )
+    {
+      uint8_t tin_neigh = section_transition_list[sec_id].in[j];
+      if ( tin_neigh == 0 ) continue;
+
+      for ( uint8_t i = 0; i < TRANSITIONS_PER_IO_CNT; i++ )
+      {
+        uint8_t tout_curr = section_transition_list[device_id].out[i];
+        if ( tout_curr != 0 && tout_curr == tin_neigh )
+        {
+          if ( i2c_section_list[sec_id].status != I2C_STATUS_EMPTY && i2c_section_list[sec_id].train_id != 0 )
+          {
+            return (int16_t)sec_id;
+          }
+        }
+      }
+    }
+  }
+
+  return -1;
+}
+
 /* ========================================================================= */
 /* i2c transmitter                                                           */
 /* ========================================================================= */
 
-static volatile uint8_t i2c_tx_cnt = 0;
+static volatile uint8_t i2c_tx_byte_cnt = 0;
 
 /*
-  Initiate IRQ-driven General Call master transmission (address 0x00, write, 5 bytes, AUTOEND)
+  Initiate IRQ-driven General Call master transmission (address 0x00, write, 7 bytes, AUTOEND)
 */
 void i2c_tx_start(void)
 {
-  i2c_tx_cnt = 0;
-  /* Configure CR2: General Call address 0x00 (SADD=0), 5 bytes payload, AUTOEND=1, START=1 */
-  I2C1->CR2 = (5UL << I2C_CR2_NBYTES_Pos) | I2C_CR2_AUTOEND | I2C_CR2_START;
+  i2c_tx_byte_cnt = 0;
+  /* Configure CR2: General Call address 0x00 (SADD=0), 7 bytes payload, AUTOEND=1, START=1 */
+  I2C1->CR2 = (7UL << I2C_CR2_NBYTES_Pos) | I2C_CR2_AUTOEND | I2C_CR2_START;
 }
 
 /*
@@ -1190,12 +1309,15 @@ void i2c_tx_queue_from_section_state(void)
       break;
   }
 
+  i2c_store_section_status(device_id, status, duty, train_id);
+
   __disable_irq();
 
   i2c_tx_queue.address = 0x00;
-  i2c_tx_queue.device_id = device_id;
+  i2c_tx_queue.section_id = device_id;
   i2c_tx_queue.status = status;
   i2c_tx_queue.duty = duty;
+  i2c_tx_queue.train_id = train_id;
   is_i2c_tx_queue_filled = 1;
 
   if ( !is_i2c_tx_send_active )
@@ -1217,7 +1339,7 @@ void i2c_tx_queue_from_section_state(void)
 void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
 {
   static uint8_t i2c_rx_buf[8];
-  static uint8_t i2c_rx_cnt = 0;
+  static uint8_t i2c_rx_byte_cnt = 0;
   static uint8_t i2c_rx_valid = 0;
 
   uint32_t isr = I2C1->ISR;
@@ -1226,7 +1348,7 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
   if ( isr & I2C_ISR_ADDR )
   {
     I2C1->ICR = I2C_ICR_ADDRCF;
-    i2c_rx_cnt = 0;
+    i2c_rx_byte_cnt = 0;
     i2c_rx_valid = 1;
   }
 
@@ -1236,7 +1358,7 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
     uint8_t b = (uint8_t)I2C1->RXDR;
 
     /* First payload byte must be event code 0x80; otherwise reject the message */
-    if ( i2c_rx_cnt == 0 )
+    if ( i2c_rx_byte_cnt == 0 )
     {
       if ( b != 0x80 )
       {
@@ -1244,11 +1366,11 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
       }
     }
 
-    if ( i2c_rx_cnt < sizeof(i2c_rx_buf) )
+    if ( i2c_rx_byte_cnt < sizeof(i2c_rx_buf) )
     {
-      i2c_rx_buf[i2c_rx_cnt] = b;
+      i2c_rx_buf[i2c_rx_byte_cnt] = b;
     }
-    i2c_rx_cnt++;
+    i2c_rx_byte_cnt++;
   }
 
   /* Transmit interrupt status: next payload byte requested by master transmitter */
@@ -1256,13 +1378,13 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
   {
     if ( is_i2c_tx_send_active )
     {
-      switch ( i2c_tx_cnt )
+      switch ( i2c_tx_byte_cnt )
       {
         case 0:
           I2C1->TXDR = 0x80;  /* Custom event code */
           break;
         case 1:
-          I2C1->TXDR = i2c_tx_send.device_id;
+          I2C1->TXDR = i2c_tx_send.section_id;
           break;
         case 2:
           I2C1->TXDR = i2c_tx_send.status;
@@ -1273,11 +1395,17 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
         case 4:
           I2C1->TXDR = (uint8_t)(i2c_tx_send.duty & 0xFF);
           break;
+        case 5:
+          I2C1->TXDR = (uint8_t)(i2c_tx_send.train_id >> 8);
+          break;
+        case 6:
+          I2C1->TXDR = (uint8_t)(i2c_tx_send.train_id & 0xFF);
+          break;
         default:
           I2C1->TXDR = 0;
           break;
       }
-      i2c_tx_cnt++;
+      i2c_tx_byte_cnt++;
     }
   }
 
@@ -1309,29 +1437,30 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
   {
     I2C1->ICR = I2C_ICR_STOPCF;
 
-    /* Valid message has 0x80 event code and exactly 5 data bytes */
-    if ( i2c_rx_valid && i2c_rx_cnt == 5 )
+    /* Valid message has 0x80 event code and exactly 7 data bytes */
+    if ( i2c_rx_valid && i2c_rx_byte_cnt == 7 )
     {
       uint8_t sender_id = i2c_rx_buf[1];
-      if ( sender_id < I2C_DEVICE_CNT )
-      {
-        i2c_device_list[sender_id].status = i2c_rx_buf[2];
-        i2c_device_list[sender_id].duty = ((uint16_t)i2c_rx_buf[3] << 8) | (uint16_t)i2c_rx_buf[4];
-      }
+      uint8_t status = i2c_rx_buf[2];
+      uint16_t duty = ((uint16_t)i2c_rx_buf[3] << 8) | (uint16_t)i2c_rx_buf[4];
+      uint16_t tid = ((uint16_t)i2c_rx_buf[5] << 8) | (uint16_t)i2c_rx_buf[6];
+      i2c_store_section_status(sender_id, status, duty, tid);
+      i2c_rx_cnt++;
     }
 
-    i2c_rx_cnt = 0;
+    i2c_rx_byte_cnt = 0;
     i2c_rx_valid = 0;
 
     /* Transmitter state handling upon STOP */
     if ( is_i2c_tx_send_active )
     {
-      if ( i2c_tx_cnt == 5 )
+      if ( i2c_tx_byte_cnt == 7 )
       {
         /* Successful transmission complete */
         is_i2c_tx_send_active = 0;
-        i2c_tx_cnt = 0;
+        i2c_tx_byte_cnt = 0;
         i2c_tx_retry_cnt = 0;
+        i2c_tx_cnt++;
         I2C1->CR2 = 0;
 
         /* If queue was filled while sending, start next transmission */
@@ -1439,19 +1568,24 @@ void drawDisplay(void)
   /* Separator line between status text and waveform graph */
   u8g2_DrawHLine(&u8g2, 0, 32, 128);
 
-#ifdef DISPLAY_SHOW_I2C_DEVICES
-  /* Display first two entries of i2c_device_list (Device 0 and Device 1) */
-  /* Line 4 (y=46): Device 0 status and duty */
-  u8g2_DrawStr(&u8g2, 0, 46, "0: S:");
-  u8g2_DrawStr(&u8g2, 32, 46, u8x8_u8toa(i2c_device_list[0].status, 1));
-  u8g2_DrawStr(&u8g2, 48, 46, "D:");
-  u8g2_DrawStr(&u8g2, 64, 46, u8x8_u16toa(i2c_device_list[0].duty, 4));
+#ifdef DISPLAY_SHOW_I2C_SECTIONS
+  /* Display first two entries of i2c_section_list (Section 0 and Section 1) plus lowest 3 digits of rx_cnt */
+  /* Line 4 (y=46): Section 0 status, duty, and train_id (least two digits) */
+  u8g2_DrawStr(&u8g2, 0, 46, "0:S:");
+  u8g2_DrawStr(&u8g2, 24, 46, u8x8_u8toa(i2c_section_list[0].status, 1));
+  u8g2_DrawStr(&u8g2, 36, 46, "D:");
+  u8g2_DrawStr(&u8g2, 50, 46, u8x8_u16toa(i2c_section_list[0].duty, 4));
+  u8g2_DrawStr(&u8g2, 80, 46, "T:");
+  u8g2_DrawStr(&u8g2, 92, 46, u8x8_u16toa((uint16_t)(i2c_section_list[0].train_id % 100), 2));
 
-  /* Line 5 (y=58): Device 1 status and duty */
-  u8g2_DrawStr(&u8g2, 0, 58, "1: S:");
-  u8g2_DrawStr(&u8g2, 32, 58, u8x8_u8toa(i2c_device_list[1].status, 1));
-  u8g2_DrawStr(&u8g2, 48, 58, "D:");
-  u8g2_DrawStr(&u8g2, 64, 58, u8x8_u16toa(i2c_device_list[1].duty, 4));
+  /* Line 5 (y=58): Section 1 status, duty, train_id (least two digits), + RX count (lowest 3 digits) */
+  u8g2_DrawStr(&u8g2, 0, 58, "1:S:");
+  u8g2_DrawStr(&u8g2, 24, 58, u8x8_u8toa(i2c_section_list[1].status, 1));
+  u8g2_DrawStr(&u8g2, 36, 58, "D:");
+  u8g2_DrawStr(&u8g2, 50, 58, u8x8_u16toa(i2c_section_list[1].duty, 4));
+  u8g2_DrawStr(&u8g2, 80, 58, "T:");
+  u8g2_DrawStr(&u8g2, 92, 58, u8x8_u16toa((uint16_t)(i2c_section_list[1].train_id % 100), 2));
+  u8g2_DrawStr(&u8g2, 110, 58, u8x8_u16toa((uint16_t)(i2c_rx_cnt % 1000), 3));
 #else
   /* Waveform graph: auto-scaled to sample_min..sample_max over y = 34..63 */
   uint16_t min_v = sample_min;
