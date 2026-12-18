@@ -105,6 +105,7 @@
 #define ADC_MAX ((1<<ADC_BIT_CNT)-1)
 #define VAR_POT_ZERO_RANGE 10
 #define VAR_POT_HALF_THRESHOLD 15U
+#define VARPOT_SPEED_CHANGE_DELTA 5U
 
 #define PWM_MODE_DRIVE_BRAKE 0
 #define PWM_MODE_DRIVE_COAST 1
@@ -126,7 +127,7 @@ typedef enum {
 } section_state_t;
 
 #define SECTION_TDT 2    /* Transition debounce time (TIM3 cycles) */
-#define SECTION_LDT 10   /* Load removed debounce time (TIM3 cycles) */
+#define SECTION_LDT 30   /* Load removed debounce time (TIM3 cycles) */
 #define SECTION_NEDT 4   /* Not-empty debounce time (TIM3 cycles) */
 
 /* I2C Multi-Section Protocol */
@@ -225,6 +226,9 @@ volatile char driver_mode_current_char = 'C';
 /* Requested driver mode character */
 /* Written: process_section_state_machine() | Read: process_mode_update() */
 volatile char driver_mode_requested_char = 'C';
+
+/* Active drive direction ('F' or 'R') for drive states and predecessor inheritance */
+volatile char active_drive_direction = 'F';
 
 /* Current PWM duty cycle setpoint */
 /* Written: set_duty_by_var_pot() | Read: (none, tracking) */
@@ -353,9 +357,22 @@ volatile uint16_t refint = 0;
 /* Read: drawDisplay() */
 extern uint8_t device_id;
 
-static uint16_t var_pot_threshold_filter(uint16_t input)
+volatile uint16_t varpot_duty = 0;
+volatile char varpot_direction = 'F';
+volatile uint8_t var_pot_state_machine_trigger = 0;
+
+typedef enum {
+  VARPOT_STATE_IDLE = 0,
+  VARPOT_STATE_DIRECTION_CHANGE,
+  VARPOT_STATE_SPEED_CHANGE
+} varpot_state_t;
+
+volatile varpot_state_t varpot_state = VARPOT_STATE_IDLE;
+
+static uint16_t var_pot_threshold_filter(uint16_t input, volatile uint8_t *sm_trigger)
 {
   static uint16_t g_hyst_output = 0;
+  uint16_t prev_output = g_hyst_output;
 
   if (input > g_hyst_output)
   {
@@ -370,6 +387,11 @@ static uint16_t var_pot_threshold_filter(uint16_t input)
     {
       g_hyst_output = input + VAR_POT_HALF_THRESHOLD;
     }
+  }
+
+  if (g_hyst_output != prev_output)
+  {
+    *sm_trigger = 1;
   }
   return g_hyst_output;
 }
@@ -616,50 +638,151 @@ uint16_t local_adc_get_value(uint8_t ch)
   return ADC1->DR;
 }
 
-void set_duty_by_var_pot(void)
+void update_varpot_parameters(void)
 {
-    uint16_t prev_duty = current_duty;
     uint16_t adc = varpot;
     uint32_t adc_zero_range = (ADC_MAX * VAR_POT_ZERO_RANGE) / 100;
     
     uint32_t duty_low = (ADC_MAX / 2) - (adc_zero_range / 2);
     uint32_t duty_high = (ADC_MAX / 2) + (adc_zero_range / 2);
     
-    tim3_duty = 0;
-
     if ( adc <= duty_low )
     {
+      varpot_direction = 'R';
       if ( duty_low > 0 )
       {
-        tim3_duty = ((uint32_t)(duty_low - adc) * TIM3_ARR) / duty_low;
+        varpot_duty = ((uint32_t)(duty_low - adc) * TIM3_ARR) / duty_low;
       }
       else
       {
-        tim3_duty = TIM3_ARR;
+        varpot_duty = TIM3_ARR;
       }
     }
     else if ( adc < duty_high )
     {
-      tim3_duty = 0;
+      varpot_duty = 0;
     }
     else
     {
+      varpot_direction = 'F';
       uint32_t span = ADC_MAX - duty_high;
       if ( span > 0 )
       {
-        tim3_duty = ((uint32_t)(adc - duty_high) * TIM3_ARR) / span;
+        varpot_duty = ((uint32_t)(adc - duty_high) * TIM3_ARR) / span;
       }
       else
       {
-        tim3_duty = TIM3_ARR;
+        varpot_duty = TIM3_ARR;
       }
     }
-    current_duty = tim3_duty;
+}
 
-    if ( current_duty != prev_duty )
-    {
-      i2c_tx_queue_from_section_state();
-    }
+void process_varpot_state_machine(void)
+{
+  uint16_t prev_duty = tim3_duty;
+  char prev_dir = driver_mode_current_char;
+
+  /* Safety clamp to ensure tim3_duty never exceeds TIM3_ARR */
+  if ( tim3_duty > TIM3_ARR )
+  {
+    tim3_duty = TIM3_ARR;
+  }
+
+  switch ( varpot_state )
+  {
+    case VARPOT_STATE_IDLE:
+      if ( var_pot_state_machine_trigger == 1 )
+      {
+        if ( varpot_direction != active_drive_direction )
+        {
+          varpot_state = VARPOT_STATE_DIRECTION_CHANGE;
+        }
+        else if ( tim3_duty != varpot_duty )
+        {
+          varpot_state = VARPOT_STATE_SPEED_CHANGE;
+        }
+        else
+        {
+          var_pot_state_machine_trigger = 0;
+        }
+      }
+      break;
+
+    case VARPOT_STATE_DIRECTION_CHANGE:
+      if ( tim3_duty > 0 )
+      {
+        if ( tim3_duty > VARPOT_SPEED_CHANGE_DELTA )
+        {
+          tim3_duty -= VARPOT_SPEED_CHANGE_DELTA;
+        }
+        else
+        {
+          tim3_duty = 0;
+        }
+      }
+      else
+      {
+        /* tim3_duty is 0: safely update active drive direction and start speed change */
+        active_drive_direction = varpot_direction;
+        varpot_state = VARPOT_STATE_SPEED_CHANGE;
+      }
+      break;
+
+    case VARPOT_STATE_SPEED_CHANGE:
+      if ( varpot_direction != active_drive_direction )
+      {
+        varpot_state = VARPOT_STATE_DIRECTION_CHANGE;
+      }
+      else
+      {
+        driver_mode_requested_char = active_drive_direction;
+
+        if ( tim3_duty < varpot_duty )
+        {
+          if ( (uint32_t)tim3_duty + VARPOT_SPEED_CHANGE_DELTA < varpot_duty )
+          {
+            tim3_duty += VARPOT_SPEED_CHANGE_DELTA;
+          }
+          else
+          {
+            tim3_duty = varpot_duty;
+          }
+        }
+        else if ( tim3_duty > varpot_duty )
+        {
+          if ( tim3_duty - varpot_duty > VARPOT_SPEED_CHANGE_DELTA )
+          {
+            tim3_duty -= VARPOT_SPEED_CHANGE_DELTA;
+          }
+          else
+          {
+            tim3_duty = varpot_duty;
+          }
+        }
+
+        if ( tim3_duty > TIM3_ARR )
+        {
+          tim3_duty = TIM3_ARR;
+        }
+
+        if ( tim3_duty == varpot_duty )
+        {
+          var_pot_state_machine_trigger = 0;
+          varpot_state = VARPOT_STATE_IDLE;
+        }
+      }
+      break;
+
+    default:
+      varpot_state = VARPOT_STATE_IDLE;
+      break;
+  }
+
+  if ( tim3_duty != prev_duty || driver_mode_current_char != prev_dir )
+  {
+    current_duty = tim3_duty;
+    i2c_tx_queue_from_section_state();
+  }
 }
 
 
@@ -787,6 +910,8 @@ void drv8876_set_forward(void)
 {
   driver_mode_current_char = 'F';
   uint16_t duty = tim3_duty;
+  if ( duty < current_probe_ticks )
+    duty = current_probe_ticks;
   if ( duty > TIM3_ARR )
     duty = TIM3_ARR;
 
@@ -807,6 +932,8 @@ void drv8876_set_reverse(void)
 {
   driver_mode_current_char = 'R';
   uint16_t duty = tim3_duty;
+  if ( duty < current_probe_ticks )
+    duty = current_probe_ticks;
   if ( duty > TIM3_ARR )
     duty = TIM3_ARR;
 
@@ -1034,19 +1161,23 @@ void process_section_state_machine(void)
        (prev_state == SECTION_STATE_EMPTY || prev_state == SECTION_STATE_NOT_EMPTY_DEBOUNCE) )
   {
     int16_t neighbor_sec = find_neighbor_section_id();
-    if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT )
+    if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT &&
+         i2c_section_list[neighbor_sec].train_id != 0 )
     {
       train_id = i2c_section_list[neighbor_sec].train_id;
+      tim3_duty = i2c_section_list[neighbor_sec].duty;
+      if ( tim3_duty > TIM3_ARR )
+        tim3_duty = TIM3_ARR;
+      active_drive_direction = (i2c_section_list[neighbor_sec].status == I2C_STATUS_REVERSE) ? 'R' : 'F';
+      var_pot_state_machine_trigger = 0;
+      varpot_state = VARPOT_STATE_IDLE;
     }
     else
     {
-      train_id = 0;
-    }
-
-    if ( train_id == 0 )
-    {
       train_max_id++;
       train_id = train_max_id;
+      active_drive_direction = varpot_direction;
+      var_pot_state_machine_trigger = 1;
     }
   }
 
@@ -1070,9 +1201,6 @@ void process_section_state_machine(void)
   {
     case SECTION_STATE_EMPTY:
     case SECTION_STATE_PREPARE_EMPTY:
-      driver_mode_requested_char = 'C';
-      break;
-
     case SECTION_STATE_TRANSITION_WAIT:
     case SECTION_STATE_TRANSITION_DEBOUNCE:
     case SECTION_STATE_NOT_EMPTY_DEBOUNCE:
@@ -1082,8 +1210,7 @@ void process_section_state_machine(void)
     case SECTION_STATE_PREPARE_DRIVE:
     case SECTION_STATE_DRIVE:
     case SECTION_STATE_DRIVE_DEBOUNCE:
-      /* In step 1: forward drive only, duty cycle forwarded from potentiometer */
-      driver_mode_requested_char = 'F';
+      driver_mode_requested_char = active_drive_direction;
       break;
   }
 
@@ -1143,6 +1270,7 @@ void process_mode_update(void)
     if ( driver_mode_current_char == 'F' )
     {
       uint16_t duty = tim3_duty;
+      if ( duty < current_probe_ticks ) duty = current_probe_ticks;
       if ( duty > TIM3_ARR ) duty = TIM3_ARR;
 #if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
       TIM3->CCR2 = duty;
@@ -1153,6 +1281,7 @@ void process_mode_update(void)
     else if ( driver_mode_current_char == 'R' )
     {
       uint16_t duty = tim3_duty;
+      if ( duty < current_probe_ticks ) duty = current_probe_ticks;
       if ( duty > TIM3_ARR ) duty = TIM3_ARR;
 #if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
       TIM3->CCR1 = duty;
@@ -1219,9 +1348,11 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   else
   {
     uint16_t lp = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 5);
-    varpot = var_pot_threshold_filter(lp);
+    varpot = var_pot_threshold_filter(lp, &var_pot_state_machine_trigger);
     refint = adc_slow_values[1];
 
+    update_varpot_parameters();
+    process_varpot_state_machine();
     process_section_state_machine();
     process_mode_update();
 
@@ -1241,6 +1372,7 @@ void i2c_receiver_init(void)
   {
     i2c_section_list[i].status = I2C_STATUS_UNKNOWN;
     i2c_section_list[i].duty = 0;
+    i2c_section_list[i].train_id = 0;
   }
 
   /* Enable clocks for I2C1 and GPIOB */
@@ -1426,7 +1558,7 @@ void i2c_tx_queue_from_section_state(void)
       }
       else
       {
-        status = I2C_STATUS_FORWARD;
+        status = (active_drive_direction == 'R') ? I2C_STATUS_REVERSE : I2C_STATUS_FORWARD;
       }
       break;
 
@@ -1654,35 +1786,59 @@ const char *get_section_state_name(section_state_t state)
   }
 }
 
+const char *format_u16(uint16_t val)
+{
+    static char buf[6];
+    char *p = buf + sizeof(buf) - 1;
+    *p = '\0';
+    if (val == 0)
+    {
+        *--p = '0';
+    }
+    else
+    {
+        while (val > 0 && p > buf)
+        {
+            *--p = '0' + (val % 10);
+            val /= 10;
+        }
+    }
+    return p;
+}
+
+const char *get_varpot_state_name(varpot_state_t state)
+{
+  switch ( state )
+  {
+    case VARPOT_STATE_IDLE: return "IDLE";
+    case VARPOT_STATE_DIRECTION_CHANGE: return "DIR_CHG";
+    case VARPOT_STATE_SPEED_CHANGE: return "SPD_CHG";
+    default: return "UNK";
+  }
+}
+
 void drawDisplay(void)
 {
   u8g2_SetFont(&u8g2, u8g2_font_6x12_tf);
   u8g2_ClearBuffer(&u8g2);
 
-  /* Line 1: Device ID in upper left corner, PA0 (Varpot), State (F/R/C), Duty */
-  char state_str[2] = {driver_mode_current_char, 0};
+  /* Line 1: Device ID, varpot_duty (4 digits), varpot_direction, varpot_state */
+  char dir_str[2] = {varpot_direction, 0};
   u8g2_DrawStr(&u8g2, 0, 10, u8x8_u8toa(device_id, 1));
   u8g2_DrawStr(&u8g2, 8, 10, ":");
-  u8g2_DrawStr(&u8g2, 16, 10, "P0:");
-  u8g2_DrawStr(&u8g2, 34, 10, u8x8_u16toa(varpot, 4));
-  u8g2_DrawStr(&u8g2, 64, 10, state_str);
-  u8g2_DrawStr(&u8g2, 74, 10, "D:");
-  u8g2_DrawStr(&u8g2, 86, 10, u8x8_u16toa(tim3_duty, 4));
+  u8g2_DrawStr(&u8g2, 16, 10, u8x8_u16toa(varpot_duty, 4));
+  u8g2_DrawStr(&u8g2, 46, 10, dir_str);
+  u8g2_DrawStr(&u8g2, 54, 10, "-");
+  u8g2_DrawStr(&u8g2, 62, 10, get_varpot_state_name(varpot_state));
 
-  /* Line 2: Last neighbor section found, Sample min and max */
-  u8g2_DrawStr(&u8g2, 0, 20, "N:");
-  if ( last_neighbor_found >= 0 )
-  {
-    u8g2_DrawStr(&u8g2, 14, 20, u8x8_u8toa((uint8_t)last_neighbor_found, 2));
-  }
-  else
-  {
-    u8g2_DrawStr(&u8g2, 14, 20, "--");
-  }
-  u8g2_DrawStr(&u8g2, 38, 20, "m:");
-  u8g2_DrawStr(&u8g2, 50, 20, u8x8_u16toa(sample_min, 4));
-  u8g2_DrawStr(&u8g2, 86, 20, "M:");
-  u8g2_DrawStr(&u8g2, 98, 20, u8x8_u16toa(sample_max, 4));
+  /* Line 2: tim3_duty (4 digits), mode, and sample_max (Mx) */
+  char mode_str[2] = {driver_mode_current_char, 0};
+  u8g2_DrawStr(&u8g2, 0, 20, "D:");
+  u8g2_DrawStr(&u8g2, 14, 20, u8x8_u16toa(tim3_duty, 4));
+  u8g2_DrawStr(&u8g2, 42, 20, "M:");
+  u8g2_DrawStr(&u8g2, 54, 20, mode_str);
+  u8g2_DrawStr(&u8g2, 64, 20, "Mx:");
+  u8g2_DrawStr(&u8g2, 84, 20, u8x8_u16toa(sample_max, 4));
 
   /* Line 3: Track Section State Machine state, debounce counter, and probe flags */
   char flags_str[5] = {
@@ -1774,7 +1930,8 @@ int main(void)
 
   /* Initial read so varpot and refint have valid values before first TIM3 period */
   varpot = local_adc_get_value(0);
-  varpot = var_pot_threshold_filter(varpot);
+  varpot = var_pot_threshold_filter(varpot, &var_pot_state_machine_trigger);
+  update_varpot_parameters();
   refint = local_adc_get_value(13);
 
   adc_sequence_init();
@@ -1786,6 +1943,5 @@ int main(void)
   for(;;)
   {     
     drawDisplay();
-    set_duty_by_var_pot();
   }
 }
