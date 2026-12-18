@@ -106,6 +106,13 @@
 #define VAR_POT_ZERO_RANGE 10
 #define VAR_POT_HALF_THRESHOLD 15U
 
+#define PWM_MODE_DRIVE_BRAKE 0
+#define PWM_MODE_DRIVE_COAST 1
+
+#ifndef DRV8876_PWM_MODE
+#define DRV8876_PWM_MODE PWM_MODE_DRIVE_COAST
+#endif
+
 /* Track Section State Machine States */
 typedef enum {
   SECTION_STATE_EMPTY = 0,
@@ -782,10 +789,18 @@ void drv8876_set_forward(void)
   uint16_t duty = tim3_duty;
   if ( duty > TIM3_ARR )
     duty = TIM3_ARR;
-  /* Forward: IN1 (CH2, PA7) = High (1, Forced Active 5), IN2 (CH1, PA6) = PWM Mode 2 (7) */
+
+#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
+  /* Forward (Drive / Coast): IN2 (CH1, PA6) = Low (4), IN1 (CH2, PA7) = PWM Mode 1 (6) */
+  TIM3->CCMR1 = (4 << TIM_CCMR1_OC1M_Pos) | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+  TIM3->CCR1 = 0;
+  TIM3->CCR2 = duty;
+#else
+  /* Forward (Drive / Brake): IN1 (CH2, PA7) = High (5), IN2 (CH1, PA6) = PWM Mode 2 (7) */
   TIM3->CCMR1 = (7 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
   TIM3->CCR1 = duty;
   TIM3->CCR2 = 0;
+#endif
 }
 
 void drv8876_set_reverse(void)
@@ -794,10 +809,18 @@ void drv8876_set_reverse(void)
   uint16_t duty = tim3_duty;
   if ( duty > TIM3_ARR )
     duty = TIM3_ARR;
-  /* Reverse: IN1 (CH2, PA7) = PWM Mode 2 (7), IN2 (CH1, PA6) = High (1, Forced Active 5) */
+
+#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
+  /* Reverse (Drive / Coast): IN1 (CH2, PA7) = Low (4), IN2 (CH1, PA6) = PWM Mode 1 (6) */
+  TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | (4 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
+  TIM3->CCR1 = duty;
+  TIM3->CCR2 = 0;
+#else
+  /* Reverse (Drive / Brake): IN1 (CH2, PA7) = PWM Mode 2 (7), IN2 (CH1, PA6) = High (5) */
   TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (7 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
   TIM3->CCR1 = 0;
   TIM3->CCR2 = duty;
+#endif
 }
 
 void drv8876_set_break(void)
@@ -1121,13 +1144,21 @@ void process_mode_update(void)
     {
       uint16_t duty = tim3_duty;
       if ( duty > TIM3_ARR ) duty = TIM3_ARR;
+#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
+      TIM3->CCR2 = duty;
+#else
       TIM3->CCR1 = duty;
+#endif
     }
     else if ( driver_mode_current_char == 'R' )
     {
       uint16_t duty = tim3_duty;
       if ( duty > TIM3_ARR ) duty = TIM3_ARR;
+#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
+      TIM3->CCR1 = duty;
+#else
       TIM3->CCR2 = duty;
+#endif
     }
     else if ( driver_mode_current_char == 'C' )
     {
