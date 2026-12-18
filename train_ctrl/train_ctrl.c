@@ -104,6 +104,7 @@
 #define ADC_BIT_CNT 12
 #define ADC_MAX ((1<<ADC_BIT_CNT)-1)
 #define VAR_POT_ZERO_RANGE 10
+#define VAR_POT_HALF_THRESHOLD 15U
 
 /* Track Section State Machine States */
 typedef enum {
@@ -344,6 +345,27 @@ volatile uint16_t refint = 0;
 /* Device ID set during build/flash (from device_id.c) */
 /* Read: drawDisplay() */
 extern uint8_t device_id;
+
+static uint16_t var_pot_threshold_filter(uint16_t input)
+{
+  static uint16_t g_hyst_output = 0;
+
+  if (input > g_hyst_output)
+  {
+    if ((input - g_hyst_output) > VAR_POT_HALF_THRESHOLD)
+    {
+      g_hyst_output = input - VAR_POT_HALF_THRESHOLD;
+    }
+  }
+  else
+  {
+    if ((g_hyst_output - input) > VAR_POT_HALF_THRESHOLD)
+    {
+      g_hyst_output = input + VAR_POT_HALF_THRESHOLD;
+    }
+  }
+  return g_hyst_output;
+}
 
 
 /* ========================================================================= */
@@ -1032,6 +1054,14 @@ void process_section_state_machine(void)
   Process requested or current driver mode updates (Forward, Reverse, Break, Coast / Probing).
   Called during slow ADC conversion completion in DMA1_Channel1_IRQHandler.
 
+  Global Inputs:
+    - driver_mode_requested_char: Requested motor driver mode ('F', 'R', 'B', 'C')
+    - driver_mode_current_char: Active motor driver mode
+    - section_state: Current block/section state
+    - probe_state: Current probe state (transition vs load)
+    - current_probe_ticks: Probe tick duration
+    - tim3_duty: Target PWM duty cycle for Timer 3
+
   Side Effects:
     - Updates motor driver PWM/CCMR settings via drv8876_set_*().
     - Updates active driver mode and probe state machine.
@@ -1137,7 +1167,8 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   }
   else
   {
-    varpot = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 5);
+    uint16_t lp = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 5);
+    varpot = var_pot_threshold_filter(lp);
     refint = adc_slow_values[1];
 
     process_section_state_machine();
@@ -1692,6 +1723,7 @@ int main(void)
 
   /* Initial read so varpot and refint have valid values before first TIM3 period */
   varpot = local_adc_get_value(0);
+  varpot = var_pot_threshold_filter(varpot);
   refint = local_adc_get_value(13);
 
   adc_sequence_init();
