@@ -118,9 +118,9 @@ typedef enum {
   SECTION_STATE_PREPARE_EMPTY
 } section_state_t;
 
-#define SECTION_TDT 6    /* Transition debounce time (TIM3 cycles) */
-#define SECTION_LDT 70   /* Load removed debounce time (TIM3 cycles) */
-#define SECTION_NEDT 16  /* Not-empty debounce time (TIM3 cycles) */
+#define SECTION_TDT 4    /* Transition debounce time (TIM3 cycles) */
+#define SECTION_LDT 20   /* Load removed debounce time (TIM3 cycles) */
+#define SECTION_NEDT 8   /* Not-empty debounce time (TIM3 cycles) */
 
 /* I2C Multi-Section Protocol */
 #define I2C_SECTION_CNT 16
@@ -937,21 +937,6 @@ void process_section_state_machine(void)
         }
         if ( section_debounce_cnt == 0 )
         {
-          int16_t neighbor_sec = find_neighbor_section_id();
-          if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT )
-          {
-            train_id = i2c_section_list[neighbor_sec].train_id;
-          }
-          else
-          {
-            train_id = 0;
-          }
-
-          if ( train_id == 0 )
-          {
-            train_max_id++;
-            train_id = train_max_id;
-          }
           section_state = SECTION_STATE_PREPARE_DRIVE;
         }
       }
@@ -1020,6 +1005,41 @@ void process_section_state_machine(void)
       section_state = SECTION_STATE_EMPTY;
       section_debounce_cnt = 0;
       break;
+  }
+
+  if ( section_state == SECTION_STATE_TRANSITION_WAIT &&
+       (prev_state == SECTION_STATE_EMPTY || prev_state == SECTION_STATE_NOT_EMPTY_DEBOUNCE) )
+  {
+    int16_t neighbor_sec = find_neighbor_section_id();
+    if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT )
+    {
+      train_id = i2c_section_list[neighbor_sec].train_id;
+    }
+    else
+    {
+      train_id = 0;
+    }
+
+    if ( train_id == 0 )
+    {
+      train_max_id++;
+      train_id = train_max_id;
+    }
+  }
+
+  if ( train_id != 0 && (section_state == SECTION_STATE_DRIVE || section_state == SECTION_STATE_DRIVE_DEBOUNCE || section_state == SECTION_STATE_PREPARE_DRIVE) )
+  {
+    for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
+    {
+      if ( i == device_id ) continue;
+      if ( i2c_section_list[i].train_id == train_id &&
+           i2c_section_list[i].status != I2C_STATUS_EMPTY &&
+           i2c_section_list[i].status != I2C_STATUS_UNKNOWN )
+      {
+        section_state = SECTION_STATE_PREPARE_EMPTY;
+        break;
+      }
+    }
   }
 
   /* Translate section state to requested TIM3 driver mode */
