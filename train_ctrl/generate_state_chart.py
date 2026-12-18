@@ -10,18 +10,18 @@ digraph section_state_machine {
 
     EMPTY [label="SECTION_STATE_EMPTY\\nMode: Coast (T&L probe)\\n- train_id = 0", fillcolor=lightyellow];
     TRANS_WAIT [label="SECTION_STATE_TRANSITION_WAIT\\nMode: Coast (T probe)\\n- Takeover train_id from neighbor\\n  (fallback: create new train_id)", fillcolor=lightcyan];
-    TRANS_DEB [label="SECTION_STATE_TRANSITION_DEBOUNCE\\nMode: Coast (T probe)\\n- Decrement debounce D (TDT=4)", fillcolor=lightcyan];
-    NE_DEB [label="SECTION_STATE_NOT_EMPTY_DEBOUNCE\\nMode: Coast (T probe)\\n- Decrement debounce D (NEDT=8)", fillcolor=lightcyan];
+    TRANS_DEB [label="SECTION_STATE_TRANSITION_DEBOUNCE\\nMode: Coast (T probe)\\n- Decrement debounce D (TDT=2)", fillcolor=lightcyan];
+    NE_DEB [label="SECTION_STATE_NOT_EMPTY_DEBOUNCE\\nMode: Coast (T probe)\\n- Decrement debounce D (NEDT=4)", fillcolor=lightcyan];
     PREP_DRIVE [label="SECTION_STATE_PREPARE_DRIVE\\nMode: Drive", fillcolor=lightgreen];
     DRIVE [label="SECTION_STATE_DRIVE\\nMode: Drive\\n- Send train_id & duty", fillcolor=lightgreen];
-    DRIVE_DEB [label="SECTION_STATE_DRIVE_DEBOUNCE\\nMode: Drive\\n- Decrement debounce D (LDT=20)", fillcolor=lightgreen];
+    DRIVE_DEB [label="SECTION_STATE_DRIVE_DEBOUNCE\\nMode: Drive\\n- Decrement debounce D (LDT=10)", fillcolor=lightgreen];
     PREP_EMPTY [label="SECTION_STATE_PREPARE_EMPTY\\nMode: Coast (T&L probe)\\n- Clear train_id = 0\\n- entry_enter_cnt++\\n- Reset flags", fillcolor=lightyellow];
 
     EMPTY -> TRANS_WAIT [label="T == 1\\n[Takeover train_id / create]"];
-    EMPTY -> NE_DEB [label="L == 1 && T == 0\\n[D = NEDT (8)]"];
+    EMPTY -> NE_DEB [label="L == 1 && T == 0\\n[D = NEDT (4)]"];
     EMPTY -> EMPTY [label="T == 0 && L == 0"];
 
-    TRANS_WAIT -> TRANS_DEB [label="T == 0\\n[D = TDT (4)]"];
+    TRANS_WAIT -> TRANS_DEB [label="T == 0\\n[D = TDT (2)]"];
     TRANS_WAIT -> TRANS_WAIT [label="T == 1"];
 
     TRANS_DEB -> TRANS_WAIT [label="T == 1\\n[Retain train_id]"];
@@ -35,7 +35,7 @@ digraph section_state_machine {
     PREP_DRIVE -> DRIVE [label="[is_transition_seen = 0]"];
     PREP_DRIVE -> PREP_EMPTY [label="[Remote train_id takeover]"];
 
-    DRIVE -> DRIVE_DEB [label="L == 0\\n[D = LDT (20)]"];
+    DRIVE -> DRIVE_DEB [label="L == 0\\n[D = LDT (10)]"];
     DRIVE -> DRIVE [label="L == 1"];
     DRIVE -> PREP_EMPTY [label="[Remote train_id takeover]"];
 

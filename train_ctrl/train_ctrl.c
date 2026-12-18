@@ -125,9 +125,9 @@ typedef enum {
   SECTION_STATE_PREPARE_EMPTY
 } section_state_t;
 
-#define SECTION_TDT 4    /* Transition debounce time (TIM3 cycles) */
-#define SECTION_LDT 20   /* Load removed debounce time (TIM3 cycles) */
-#define SECTION_NEDT 8   /* Not-empty debounce time (TIM3 cycles) */
+#define SECTION_TDT 2    /* Transition debounce time (TIM3 cycles) */
+#define SECTION_LDT 10   /* Load removed debounce time (TIM3 cycles) */
+#define SECTION_NEDT 4   /* Not-empty debounce time (TIM3 cycles) */
 
 /* I2C Multi-Section Protocol */
 #define I2C_SECTION_CNT 16
