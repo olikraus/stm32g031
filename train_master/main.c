@@ -1,6 +1,6 @@
 /*
-  main.c - Application with KY-040 Encoder & Pushbutton for JLX240160 on STM32G031 (train_master)
-           with Hardware SPI @ 16 MHz and 1 kHz Heartbeat on PA5 via SysTick Handler
+  main.c - U8g2 MUI Menu Application for JLX240160 on STM32G031 (train_master)
+           with Hardware SPI @ 16 MHz, 1 kHz Heartbeat on PA5, and Rotary Encoder MUI Navigation
 */
 
 #include "stm32g0xx.h"
@@ -9,9 +9,13 @@
 #include "u8g2.h"
 #include "u8x8cb.h"
 #include "encoder.h"
+#include "mui.h"
+#include "mui_u8g2.h"
 
 u8g2_t u8g2;
+mui_t mui;
 volatile unsigned long SysTickCount = 0;
+static uint32_t global_fps = 0;
 
 void __attribute__ ((interrupt, used)) SysTick_Handler(void)
 {
@@ -54,16 +58,94 @@ void format_int32(int32_t val, char *buf)
   buf[idx] = '\0';
 }
 
+/* Custom MUI callback for Info 1 (General Info & FPS) */
+uint8_t show_general_info(mui_t *ui, uint8_t msg)
+{
+  if (msg == MUIF_MSG_DRAW)
+  {
+    u8g2_uint_t x = mui_get_x(ui);
+    u8g2_uint_t y = mui_get_y(ui);
+    
+    char fps_buf[16];
+    format_int32(global_fps, fps_buf);
+
+    u8g2_SetFont(&u8g2, u8g2_font_6x12_tr);
+    u8g2_DrawStr(&u8g2, x, y, "Display: JLX240160");
+    u8g2_DrawStr(&u8g2, x, y + 15, "Controller: STM32G031");
+    u8g2_DrawStr(&u8g2, x, y + 30, "Live FPS:");
+    u8g2_DrawStr(&u8g2, x + 90, y + 30, fps_buf);
+    u8g2_DrawStr(&u8g2, x, y + 45, "Heartbeat: PA5 @ 1kHz");
+  }
+  return 0;
+}
+
+/* Custom MUI callback for Info 2 (Encoder Stats) */
+uint8_t show_encoder_stats(mui_t *ui, uint8_t msg)
+{
+  if (msg == MUIF_MSG_DRAW)
+  {
+    u8g2_uint_t x = mui_get_x(ui);
+    u8g2_uint_t y = mui_get_y(ui);
+    
+    char cnt_buf[16];
+    format_int32(rotenc_counter, cnt_buf);
+
+    u8g2_SetFont(&u8g2, u8g2_font_6x12_tr);
+    u8g2_DrawStr(&u8g2, x, y, "SW Counter:");
+    u8g2_DrawStr(&u8g2, x + 90, y, cnt_buf);
+
+    u8g2_DrawStr(&u8g2, x, y + 15, "Button State:");
+    u8g2_DrawStr(&u8g2, x + 90, y + 15, rotenc_button_state ? "PRESSED" : "RELEASED");
+
+    u8g2_DrawStr(&u8g2, x, y + 30, "Long Press:");
+    u8g2_DrawStr(&u8g2, x + 90, y + 30, ">= 2 sec");
+
+    u8g2_DrawStr(&u8g2, x, y + 45, "Action:");
+    u8g2_DrawStr(&u8g2, x + 90, y + 45, "Long Press=Home");
+  }
+  return 0;
+}
+
+muif_t muif_list[] = {
+  MUIF_U8G2_FONT_STYLE(0, u8g2_font_helvR08_tr),
+  MUIF_U8G2_FONT_STYLE(1, u8g2_font_helvB08_tr),
+  MUIF_LABEL(mui_u8g2_draw_text),
+  MUIF_GOTO(mui_u8g2_btn_goto_w1_pi),
+  MUIF_RO("GI", show_general_info),
+  MUIF_RO("GS", show_encoder_stats),
+  MUIF_BUTTON("GO", mui_u8g2_btn_goto_wm_fi)
+};
+
+fds_t fds_data[] = 
+
+MUI_FORM(1)
+MUI_STYLE(1)
+MUI_LABEL(10, 15, "TRAIN MASTER CONTROL")
+MUI_STYLE(0)
+MUI_GOTO(10, 35, 2, "Info 1: General & FPS")
+MUI_GOTO(10, 55, 3, "Info 2: Encoder Stats")
+
+MUI_FORM(2)
+MUI_STYLE(1)
+MUI_LABEL(10, 15, "Info 1: General Info")
+MUI_STYLE(0)
+MUI_XY("GI", 10, 35)
+MUI_XYAT("GO", 170, 150, 1, " Back ")
+
+MUI_FORM(3)
+MUI_STYLE(1)
+MUI_LABEL(10, 15, "Info 2: Encoder Stats")
+MUI_STYLE(0)
+MUI_XY("GS", 10, 35)
+MUI_XYAT("GO", 170, 150, 1, " Back ")
+
+;
+
 int main(void)
 {
   uint32_t start_ms;
   uint32_t frame_cnt = 0;
   uint32_t fps = 0;
-
-  char cnt_buf[16];
-  uint8_t last_left = 0;
-  uint8_t last_right = 0;
-  uint8_t last_pressed = 0;
 
   set_64mhz_sysclk();
 
@@ -89,56 +171,51 @@ int main(void)
   u8g2_InitDisplay(&u8g2);
   u8g2_SetPowerSave(&u8g2, 0);
 
+  mui_Init(&mui, &u8g2, fds_data, muif_list, sizeof(muif_list)/sizeof(muif_t));
+  mui_GotoForm(&mui, 1, 0);
+
   start_ms = SysTickCount;
 
   for (;;)
   {
-    if (rotenc_left) { last_left = 1; rotenc_left = 0; }
-    if (rotenc_right) { last_right = 1; rotenc_right = 0; }
-    if (rotenc_button_is_pressed) { last_pressed = 1; rotenc_button_is_pressed = 0; }
+    /* Handle Encoder Rotation */
+    if (rotenc_left)
+    {
+      mui_PrevField(&mui);
+      rotenc_left = 0;
+    }
+    if (rotenc_right)
+    {
+      mui_NextField(&mui);
+      rotenc_right = 0;
+    }
+
+    /* Handle Long Press: Global Home Shortcut (returns to Form 1 from anywhere) */
+    if (rotenc_button_is_long)
+    {
+      mui_GotoForm(&mui, 1, 0);
+      rotenc_button_is_long = 0;
+      rotenc_button_is_short = 0;
+    }
+
+    /* Handle Short Press: Select Menu Item */
+    if (rotenc_button_is_short)
+    {
+      mui_SendSelect(&mui);
+      rotenc_button_is_short = 0;
+    }
 
     u8g2_FirstPage(&u8g2);
     do {
-      u8g2_DrawFrame(&u8g2, 0, 0, 240, 160);
-      u8g2_DrawFrame(&u8g2, 2, 2, 236, 156);
-
-      u8g2_SetFont(&u8g2, u8g2_font_helvB14_tr);
-      u8g2_DrawStr(&u8g2, 45, 30, "Train Master");
-
-      format_int32(rotenc_counter, cnt_buf);
-      u8g2_SetFont(&u8g2, u8g2_font_helvB10_tr);
-      u8g2_DrawStr(&u8g2, 25, 60, "Counter:");
-      u8g2_DrawStr(&u8g2, 110, 60, cnt_buf);
-
-      u8g2_DrawStr(&u8g2, 25, 80, "Button:");
-      u8g2_DrawStr(&u8g2, 110, 80, rotenc_button_state ? "PRESSED " : "RELEASED");
-
-      u8g2_DrawStr(&u8g2, 25, 100, "Action:");
-      char act_buf[32] = "";
-      uint8_t a_idx = 0;
-      if (last_left)  { act_buf[a_idx++] = 'L'; act_buf[a_idx++] = '<'; }
-      if (last_right) { act_buf[a_idx++] = 'R'; act_buf[a_idx++] = '>'; }
-      if (last_pressed) { act_buf[a_idx++] = 'P'; act_buf[a_idx++] = '!'; }
-      act_buf[a_idx] = '\0';
-      u8g2_DrawStr(&u8g2, 110, 100, act_buf);
-
-      u8g2_SetFont(&u8g2, u8g2_font_6x12_tr);
-      u8g2_DrawStr(&u8g2, 25, 125, "Display: JLX240160 (ST75256)");
-      u8g2_DrawStr(&u8g2, 25, 140, "FPS:");
-      u8g2_DrawStr(&u8g2, 55, 140, u8x8_u16toa(fps, 3));
-      u8g2_DrawStr(&u8g2, 120, 140, "HB: PA5 @ 1kHz");
-
+      mui_Draw(&mui);
     } while (u8g2_NextPage(&u8g2));
-
-    last_left = 0;
-    last_right = 0;
-    last_pressed = 0;
 
     frame_cnt++;
 
     if (SysTickCount - start_ms >= 1000)
     {
       fps = frame_cnt;
+      global_fps = fps;
       frame_cnt = 0;
       start_ms = SysTickCount;
     }
