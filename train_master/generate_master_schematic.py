@@ -149,10 +149,9 @@ def create_master_schematic():
         d += elm.Ground()
 
         # -------------------------------------------------------------
-        # 6. Completely Redesigned Planar Zero-Crossing Routing in the Gap
-        # Directly between WeAct bottom (Y = 0.0) and LCD top (Y = -5.6)
+        # 6. Planar Zero-Crossing Routing in the Gap (Y = 0.0 to -5.6)
         # -------------------------------------------------------------
-        # 6.1: LCD_SCK (PA2, weact.p9) -> D0(SCK) (lcd_p18, furthest right pin): Track Y = -2.2
+        # 6.1: LCD_SCK (PA2, weact.p9) -> D0(SCK) (lcd_p18): Track Y = -2.2
         d += elm.Line().left(1.0).at(weact.p9)
         d += elm.Line().to((-1.5, -2.2))
         d += elm.Line().to((lcd.lcd_p18.x, -2.2))
@@ -176,35 +175,34 @@ def create_master_schematic():
         d += elm.Line().to((lcd.lcd_p10.x, -3.4))
         d += elm.Line().to(lcd.lcd_p10)
 
-        # 6.4: LCD_DC (PA0, weact.p7) -> RS (lcd_p8, furthest left pin): Track Y = -4.0
+        # 6.4: LCD_DC (PA0, weact.p7) -> RS (lcd_p8): Track Y = -4.0
         d += elm.Line().left(2.5).at(weact.p7)
         d += elm.Line().to((-3.0, -4.0))
         d += elm.Line().to((lcd.lcd_p8.x, -4.0))
         d += elm.Line().to(lcd.lcd_p8)
 
         # -------------------------------------------------------------
-        # 7. LCD Power & Ground Connections
+        # 7. LCD Power & Backlight Connections
         # -------------------------------------------------------------
-        # Pins 5 (LEDA) & 7 (VDD) are to the left of RS (Pin 8), clean local rail
-        d += elm.Line().up(0.6).at(lcd.lcd_p5)
-        d += elm.Dot()
-        d += elm.Line().to((lcd.lcd_p7.x, lcd.lcd_p5.y + 0.6))
-        d += elm.Line().at(lcd.lcd_p7).to((lcd.lcd_p7.x, lcd.lcd_p5.y + 0.6))
-        d += elm.Dot()
-        d += elm.Line().up(0.4).at(((lcd.lcd_p5.x + lcd.lcd_p7.x) / 2.0, lcd.lcd_p5.y + 0.6))
+        # Pin 5 (LEDA): Connected via 10 Ohm resistor to +5V
+        d += elm.Resistor().length(1.2).up().at(lcd.lcd_p5).label("10 Ω", loc="left")
+        d += elm.Dot(open=True).label("+5V", loc="top")
+
+        # Pin 7 (VDD): Digital circuit supply +3.3V
+        d += elm.Line().length(0.8).up().at(lcd.lcd_p7)
         d += elm.Dot(open=True).label("+3.3V", loc="top")
 
-        # Pin 9 (RES) connects straight up to +3.3V
-        d += elm.Line().up(0.8).at(lcd.lcd_p9)
+        # Pin 9 (RES): Reset tied to +3.3V
+        d += elm.Line().length(0.8).up().at(lcd.lcd_p9)
         d += elm.Dot(open=True).label("+3.3V", loc="top")
 
-        # Pin 6 (VSS) connects down to Ground
+        # Pin 6 (VSS): Ground
         d += elm.Line().down(1.0).at(lcd.lcd_p6)
         d += elm.Ground()
 
         d.save(svg_path)
         d.save(png_path)
-    print("Train Master perfect gap planar schematic generated successfully.")
+    print("Train Master updated schematic with LEDA 10 Ohm to +5V generated successfully.")
 
 if __name__ == "__main__":
     create_master_schematic()
