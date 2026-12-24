@@ -25,8 +25,8 @@ def create_master_schematic():
             elm.IcPin(name="GND (5)", pin="5", side="left", slot="6/10", anchorname="p5"),
             elm.IcPin(name="NRST (6)", pin="6", side="left", slot="5/10"),
             elm.IcPin(name="PA0 / LCD_DC (7)", pin="7", side="left", slot="4/10", anchorname="p7"),
-            elm.IcPin(name="PA1 / LCD_MOSI (8)", pin="8", side="left", slot="3/10", anchorname="p8"),
-            elm.IcPin(name="PA2 / LCD_SCK (9)", pin="9", side="left", slot="2/10", anchorname="p9"),
+            elm.IcPin(name="PA1 / LCD_SCK (8)", pin="8", side="left", slot="3/10", anchorname="p8"),
+            elm.IcPin(name="PA2 / LCD_MOSI (9)", pin="9", side="left", slot="2/10", anchorname="p9"),
             elm.IcPin(name="PA3 / LCD_CS (10)", pin="10", side="left", slot="1/10", anchorname="p10"),
         ]
         
@@ -37,8 +37,8 @@ def create_master_schematic():
             elm.IcPin(name="PA8 / ENC_A (17)", pin="17", side="right", slot="7/10", anchorname="p17"),
             elm.IcPin(name="PA7 / ENC_B (16)", pin="16", side="right", slot="6/10", anchorname="p16"),
             elm.IcPin(name="PA6 / ENC_SW (15)", pin="15", side="right", slot="5/10", anchorname="p15"),
-            elm.IcPin(name="PA5 (14)", pin="14", side="right", slot="4/10"),
-            elm.IcPin(name="PA4 / LCD_RES (13)", pin="13", side="right", slot="3/10", anchorname="p13"),
+            elm.IcPin(name="PA5 / Heartbeat (14)", pin="14", side="right", slot="4/10", anchorname="p14"),
+            elm.IcPin(name="PA4 (Unconnected) (13)", pin="13", side="right", slot="3/10", anchorname="p13"),
             elm.IcPin(name="5V (12)", pin="12", side="right", slot="2/10", anchorname="p12"),
             elm.IcPin(name="GND (11)", pin="11", side="right", slot="1/10", anchorname="p11"),
         ]
@@ -140,25 +140,29 @@ def create_master_schematic():
         d += elm.Line().to((weact.p15.x + 3.0, ky.ky_p3.y))
         d += elm.Line().to(ky.ky_p3)
 
-        d += elm.Line().right(1.5).at(ky.ky_p4)
+        d += elm.Line().right(1.5).at(weact.p4)
         d += elm.Line().up(2.5)
         d += elm.Dot(open=True).label("+3.3V", loc="right")
 
-        d += elm.Line().right(1.5).at(ky.ky_p5)
+        d += elm.Line().right(1.5).at(weact.p5)
         d += elm.Line().down(1.5)
         d += elm.Ground()
 
+        # Heartbeat annotation on PA5 (pin 14)
+        d += elm.Line().right(1.0).at(weact.p14)
+        d += elm.Dot(open=True).label("Heartbeat (1 kHz)", loc="right")
+
         # -------------------------------------------------------------
-        # 6. Planar Zero-Crossing Routing in the Gap (Y = 0.0 to -5.6)
+        # 6. Orthogonal Interconnections (WeAct <-> LCD Module)
         # -------------------------------------------------------------
-        # 6.1: LCD_SCK (PA2, weact.p9) -> D0(SCK) (lcd_p18): Track Y = -2.2
-        d += elm.Line().left(1.0).at(weact.p9)
+        # 6.1: LCD_SCK (PA1, weact.p8) -> D0(SCK) (lcd_p18): Track Y = -2.2
+        d += elm.Line().left(1.0).at(weact.p8)
         d += elm.Line().to((-1.5, -2.2))
         d += elm.Line().to((lcd.lcd_p18.x, -2.2))
         d += elm.Line().to(lcd.lcd_p18)
 
-        # 6.2: LCD_MOSI (PA1, weact.p8) -> SDA Bus (D3..D1, pins 15..17): Track Y = -2.8
-        d += elm.Line().left(1.5).at(weact.p8)
+        # 6.2: LCD_MOSI (PA2, weact.p9) -> SDA Bus (D3..D1, pins 15..17): Track Y = -2.8
+        d += elm.Line().left(1.5).at(weact.p9)
         d += elm.Line().to((-2.0, -2.8))
         d += elm.Line().to((lcd.lcd_p15.x, -2.8))
         d += elm.Line().to((lcd.lcd_p17.x, -2.8))
@@ -202,7 +206,7 @@ def create_master_schematic():
 
         d.save(svg_path)
         d.save(png_path)
-    print("Train Master updated schematic with LEDA 10 Ohm to +5V generated successfully.")
+    print("Train Master schematic updated successfully (PA4 unconnected).")
 
 if __name__ == "__main__":
     create_master_schematic()

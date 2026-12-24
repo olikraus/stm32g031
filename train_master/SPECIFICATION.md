@@ -9,23 +9,23 @@ The WeAct Studio STM32G0xx/C0xx Core Board (48-pin LQFP package) provides a robu
 
 | Pin # | Signal / Label | Description |
 |:---:|:---|:---|
-| **1** | **B7** | GPIOB Pin 7 |
+| **1** | **B7** | GPIOB Pin 7 (I2C1_SDA) |
 | **2** | **C14** | GPIOC Pin 14 (OSC32_IN) |
 | **3** | **C15** | GPIOC Pin 15 (OSC32_OUT) |
 | **4** | **3V3** | 3.3V Regulator Output / Supply |
 | **5** | **GND** | Ground |
 | **6** | **NRST** | Reset |
 | **7** | **A0** | GPIOA Pin 0 (Data/Command `DC` for LCD) |
-| **8** | **A1** | GPIOA Pin 1 (SPI Data `MOSI` / `SDA`) |
-| **9** | **A2** | GPIOA Pin 2 (SPI Clock `SCK`) |
+| **8** | **A1** | GPIOA Pin 1 (SPI Clock `SCK`) |
+| **9** | **A2** | GPIOA Pin 2 (SPI Data `MOSI` / `SDA`) |
 | **10** | **A3** | GPIOA Pin 3 (Chip Select `CS`) |
 | **11** | **GND** | Ground |
 | **12** | **5V** | 5V Input / USB Power |
-| **13** | **A4** | GPIOA Pin 4 (Reset for LCD / Backup) |
-| **14** | **A5** | GPIOA Pin 5 |
-| **15** | **A6** | GPIOA Pin 6 |
-| **16** | **A7** | GPIOA Pin 7 (Rotary Encoder B / TIM1) |
-| **17** | **A8** | GPIOA Pin 8 (Rotary Encoder A / TIM1_CH1) |
+| **13** | **A4** | GPIOA Pin 4 (Unconnected / Free GPIO) |
+| **14** | **A5** | GPIOA Pin 5 (1 kHz Heartbeat Output) |
+| **15** | **A6** | GPIOA Pin 6 (Rotary Encoder Pushbutton `ENC_SW`) |
+| **16** | **A7** | GPIOA Pin 7 (Rotary Encoder DT `ENC_B`) |
+| **17** | **A8** | GPIOA Pin 8 (Rotary Encoder CLK `ENC_A`) |
 | **18** | **A11** | GPIOA Pin 11 (USART1_CTS / USB_DM) |
 | **19** | **A12** | GPIOA Pin 12 (USB_DP) |
 | **20** | **B6** | GPIOB Pin 6 (I2C1_SCL / USART1_TX) |
@@ -38,27 +38,32 @@ To ensure consistency across the entire model railway system, all track section 
 
 ## 4. Hardware Pinout & Peripherals
 
-### 4.1 Rotary Encoder (TIM1 Encoder Mode)
-- **Inputs:** Connected to pins **PA8** (TI1) and **PA7** (TI2).
+### 4.1 Rotary Encoder & Pushbutton (KY-040)
+- **Quadrature Inputs:** Connected to pins **PA8** (CLK) and **PA7** (DT).
+- **Pushbutton:** Connected to pin **PA6** (`ENC_SW`).
 - **Peripheral:** TIM1 (Advanced Control Timer) configured in Quadrature Encoder Interface mode.
 
 ### 4.2 U8g2 Monochrome LCD Display (SPI Mode)
-- **Interface:** Software/Hardware SPI (non-DMA mode, adapted from the reference STM32L031 `u8x8cb.c` driver).
+- **Interface:** Hardware SPI (`SPI1`, non-DMA mode).
 - **Pin Assignment:**
   - **PA0:** Register Select / Data-Command (`DC` / `A0`)
-  - **PA1:** SPI Data (`MOSI` / `SDA`)
-  - **PA2:** SPI Clock (`SCK`)
+  - **PA1:** SPI Clock (`SCK`)
+  - **PA2:** SPI Data (`MOSI` / `SDA`)
   - **PA3:** Chip Select (`CS`)
-  - **PA4:** Reset (`RES`)
+  - **PA4:** Unconnected (LCD `RES` tied to +3.3V)
+  - **LEDA:** Backlight via 10 Ω resistor to +5V.
 
-### 4.3 I2C Communication Interface
+### 4.3 System Diagnostics & Heartbeat
+- **PA5:** 1 kHz square wave heartbeat output driven by SysTick timer interrupt.
+
+### 4.4 I2C Communication Interface
 - **Role:** Master / Passive Listener & Command Sender.
 - **Functionality:**
-  - Communicates with sibling `train_ctrl` section controllers over I2C (PB6 for SCL, PB7/PA1 for SDA depending on AF).
+  - Communicates with sibling `train_ctrl` section controllers over I2C (PB6 for SCL, PB7 for SDA).
   - Listens to broadcast messages from section controllers to maintain a real-time global state map of all track sections.
 
 ## 5. Software Architecture & State Machine
 - **Main Loop:** Non-blocking event loop driven by timer interrupts and I2C event callbacks.
-- **Encoder Handler:** Reads `TIM1->CNT` to process user input.
+- **Encoder Handler:** Reads `TIM1->CNT` to process user input and polls `PA6` for pushbutton state.
 - **Display Driver (U8g2):** Renders system status, train speeds, and layout state on the LCD.
 - **I2C Listener:** Background ISR capturing broadcast frames from section controllers.
