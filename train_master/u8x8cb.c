@@ -104,7 +104,9 @@ uint8_t u8x8_byte_stm32g0_hw_spi(u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, voi
       GPIOA->OTYPER &= ~(GPIO_OTYPER_OT1 | GPIO_OTYPER_OT2);     /* Push-pull */
       GPIOA->PUPDR &= ~(GPIO_PUPDR_PUPD1 | GPIO_PUPDR_PUPD2);    /* No pull */
 
-      /* Configure SPI1: Master mode, SSM/SSI=1, BR /4 prescaler (16 MHz at 64 MHz SYSCLK) */
+      /* Configure SPI1: Master mode, SSM/SSI=1 */
+      /* 16 MHz at 64 MHz SYSCLK (BR /4 prescaler): SPI1->CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | SPI_CR1_BR_0; */
+      /* 32 MHz at 64 MHz SYSCLK (BR /2 prescaler): SPI1->CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI; */
       SPI1->CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | SPI_CR1_BR_0;
       SPI1->CR2 = SPI_CR2_FRXTH | SPI_CR2_DS_0 | SPI_CR2_DS_1 | SPI_CR2_DS_2;
       SPI1->CR1 |= SPI_CR1_SPE;
