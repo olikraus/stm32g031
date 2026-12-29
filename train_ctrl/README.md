@@ -177,11 +177,19 @@ Based on a system core clock ($f_{\text{CPU}}$) of **64 MHz** and TIM3 operating
    - **Time**: $2\text{ ms} = \mathbf{2,000\ \mu\text{s}}$
    - **Clock Ticks**: $64\text{ MHz} \times 2\text{ ms} = \mathbf{128,000\text{ CPU clock cycles}}$ (HCLK ticks).
 
-2. **128 ADC Sampling & DMA Process Window**:
-   - **Probe Pulse Width**: TIM3 probe ticks (`current_probe_ticks`, default 25 ticks out of 2047 ARR) yield an active probe pulse duration of $\approx \mathbf{24.4\ \mu\text{s}}$ ($\approx \mathbf{1,562\text{ clock cycles}}$).
-   - **Sampling & DMA**: All 128 ADC samples (`ADC_SAMPLE_CNT = 128`) are triggered and transferred via DMA (DMA1 Channel 1) within this active probe window at the start of the cycle.
+2. **ADC Conversion & 128-Sample Sequence Window**:
+   - **ADC Clock**: Synchronous $\text{PCLK}/4 = \mathbf{16\text{ MHz}}$ ($1\text{ ADC clock cycle} = 62.5\text{ ns} = 4\text{ CPU clock ticks}$).
+   - **Single Conversion**: $1.5\text{ cycles (sampling)} + 12.5\text{ cycles (SAR)} = \mathbf{14\text{ ADC clock cycles}} = \mathbf{0.875\ \mu\text{s}} = \mathbf{56\text{ CPU clock ticks}}$.
+   - **Total 128-Sample Window (`ADC_SAMPLE_CNT = 128`)**:
+     - **Time**: $128 \times 0.875\ \mu\text{s} = \mathbf{112.0\ \mu\text{s}}$ ($\approx 5.6\%$ of the 2 ms period).
+     - **ADC Cycles**: $128 \times 14 = \mathbf{1,792\text{ ADC clock cycles}}$.
+     - **CPU Clock Ticks**: $1,792 \times 4 = \mathbf{7,168\text{ CPU clock ticks}}$.
 
-3. **Postprocessing Duration**:
+3. **Active Probe Pulse (`current_probe_ticks = 25`)**:
+   - **Pulse Duration**: TIM3 probe ticks (default 25 ticks out of 2047 ARR) yield an active pulse of $\approx \mathbf{24.2\ \mu\text{s}}$ ($\approx \mathbf{1,550\text{ CPU clock ticks}}$).
+   - **Sampling Overlap**: The active probe pulse ends after the first $\approx \mathbf{27.6\text{ samples}}$. The remaining $\approx 100$ samples are acquired while the bridge returns to Coast (Hi-Z) mode.
+
+4. **Postprocessing Duration**:
    - **Execution**: Triggered immediately upon DMA completion via `DMA1_Channel1_IRQHandler()`.
-   - **Time / Ticks**: Takes roughly $\mathbf{200\text{ to} 800\text{ clock cycles}}$ ($\approx \mathbf{3.1\ \mu\text{s} \text{ to} 12.5\ \mu\text{s}}$), leaving $>98\%$ of the 2 ms period free for background tasks and OLED display updates.
+   - **Time / Ticks**: Takes roughly $\mathbf{200\text{ to} 800\text{ clock cycles}}$ ($\approx \mathbf{3.1\ \mu\text{s} \text{ to} 12.5\ \mu\text{s}}$), leaving $>93\%$ of the 2 ms period free for background tasks and OLED display updates.
 
