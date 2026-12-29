@@ -234,8 +234,8 @@ volatile char active_drive_direction = 'F';
 /* Written: set_duty_by_var_pot() | Read: (none, tracking) */
 volatile uint16_t current_duty = 0;
 
-/* Current probe ticks for coast probing */
-/* Written: drv8876_set_coast_*() | Read: process_mode_update() */
+/* Current probe ticks for coast probing and minimum duty floor */
+/* Written: (none, constant default) | Read: process_mode_update(), drv8876_set_forward(), drv8876_set_reverse() */
 volatile uint16_t current_probe_ticks = 25;
 
 /* Calculated TIM3 duty cycle */
@@ -965,7 +965,6 @@ void drv8876_set_coast_transition_probe(uint16_t probe_ticks)
   probe_state = PROBE_STATE_TRANSITION;
   if ( probe_ticks > TIM3_ARR )
     probe_ticks = TIM3_ARR;
-  current_probe_ticks = probe_ticks;
 
   /* Coast with Transition Probe: IN1 (CH2) and IN2 (CH1) in PWM Mode 1 (6), both pulse high */
   TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
@@ -979,7 +978,6 @@ void drv8876_set_coast_load_probe(uint16_t probe_ticks)
   probe_state = PROBE_STATE_LOAD;
   if ( probe_ticks > TIM3_ARR )
     probe_ticks = TIM3_ARR;
-  current_probe_ticks = probe_ticks;
 
   /* Coast with Load Probe: IN1 (CH2) pulses high, IN2 (CH1) = 0 */
   TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;

@@ -168,3 +168,20 @@ struct section_transition_struct
 - **Line 2 (`N:`)**: Last neighbor section found (`last_neighbor_found`).
 - **Line 4 (`0:S:...`)**: Section 0 status, duty, lowest 2 digits of `train_id`, and lowest 3 digits of `section_state_entry_enter_cnt`.
 - **Line 5 (`1:S:...`)**: Section 1 status, duty, lowest 2 digits of `train_id`, and lowest 3 digits of `i2c_rx_cnt`.
+
+## PWM Timing
+
+Based on a system core clock ($f_{\text{CPU}}$) of **64 MHz** and TIM3 operating at **500 Hz**:
+
+1. **500 Hz Period Duration**:
+   - **Time**: $2\text{ ms} = \mathbf{2,000\ \mu\text{s}}$
+   - **Clock Ticks**: $64\text{ MHz} \times 2\text{ ms} = \mathbf{128,000\text{ CPU clock cycles}}$ (HCLK ticks).
+
+2. **128 ADC Sampling & DMA Process Window**:
+   - **Probe Pulse Width**: TIM3 probe ticks (`current_probe_ticks`, default 25 ticks out of 2047 ARR) yield an active probe pulse duration of $\approx \mathbf{24.4\ \mu\text{s}}$ ($\approx \mathbf{1,562\text{ clock cycles}}$).
+   - **Sampling & DMA**: All 128 ADC samples (`ADC_SAMPLE_CNT = 128`) are triggered and transferred via DMA (DMA1 Channel 1) within this active probe window at the start of the cycle.
+
+3. **Postprocessing Duration**:
+   - **Execution**: Triggered immediately upon DMA completion via `DMA1_Channel1_IRQHandler()`.
+   - **Time / Ticks**: Takes roughly $\mathbf{200\text{ to} 800\text{ clock cycles}}$ ($\approx \mathbf{3.1\ \mu\text{s} \text{ to} 12.5\ \mu\text{s}}$), leaving $>98\%$ of the 2 ms period free for background tasks and OLED display updates.
+
