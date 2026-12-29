@@ -191,5 +191,16 @@ Based on a system core clock ($f_{\text{CPU}}$) of **64 MHz** and TIM3 operating
 
 4. **Postprocessing Duration**:
    - **Execution**: Triggered immediately upon DMA completion via `DMA1_Channel1_IRQHandler()`.
-   - **Time / Ticks**: Takes roughly $\mathbf{200\text{ to} 800\text{ clock cycles}}$ ($\approx \mathbf{3.1\ \mu\text{s} \text{ to} 12.5\ \mu\text{s}}$), leaving $>93\%$ of the 2 ms period free for background tasks and OLED display updates.
+   - **Time / Ticks**: Takes roughly $\mathbf{200\text{ to} 800\text{ clock cycles}}$ ($\approx \mathbf{3.1\ \mu\text{s} \text{ to} 12.5\ \mu\text{s}}$).
+
+### Cycle Budget & CPU Load Summary (per 128,000 CPU Clocks / 2 ms)
+
+Because the ADC conversions and data transfers run autonomously via hardware DMA (DMA1 Channel 1), the Cortex-M0+ CPU is **not blocked** during sampling:
+
+| Phase | Duration ($\mu\text{s}$) | Clock Cycles | CPU Load / Utilization |
+| :--- | :--- | :--- | :--- |
+| **1. ADC Sampling (128 samples)** | $112.0\ \mu\text{s}$ | $7,168$ clocks | **0% CPU** (autonomous ADC + DMA transfer) |
+| **2. Postprocessing (ISR)** | $3.1\text{--}12.5\ \mu\text{s}$ | $\approx 200\text{--}800$ clocks ($\approx 1,000$) | **< 1% CPU** (active only in `DMA1_Channel1_IRQHandler`) |
+| **3. Main Loop & Background Budget** | $\approx 1,875\ \mu\text{s}$ | $\approx 127,000$ clocks | **> 99% CPU Free** (for OLED rendering, I2C, state logic) |
+
 
