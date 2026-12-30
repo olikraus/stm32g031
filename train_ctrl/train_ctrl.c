@@ -117,18 +117,22 @@
 /* Track Section State Machine States */
 typedef enum {
   SECTION_STATE_EMPTY = 0,
-  SECTION_STATE_TRANSITION_WAIT,
-  SECTION_STATE_TRANSITION_DEBOUNCE,
-  SECTION_STATE_NOT_EMPTY_DEBOUNCE,
-  SECTION_STATE_PREPARE_DRIVE,
+  SECTION_STATE_WAIT_TRANSITION_OR_LOAD,
   SECTION_STATE_DRIVE,
   SECTION_STATE_DRIVE_DEBOUNCE,
-  SECTION_STATE_PREPARE_EMPTY
+  SECTION_STATE_COOLDOWN
 } section_state_t;
 
-#define SECTION_TDT 2    /* Transition debounce time (TIM3 cycles) */
-#define SECTION_LDT 30   /* Load removed debounce time (TIM3 cycles) */
-#define SECTION_NEDT 4   /* Not-empty debounce time (TIM3 cycles) */
+#define SECTION_STATE_TRANSITION_TIMEOUT 700  /* TIM3 cycles (~1.4 s at 500 Hz) */
+#define SECTION_STATE_DRIVE_DEBOUNCE_CNT 10   /* TIM3 cycles (~20 ms at 500 Hz) */
+#define SECTION_STATE_COOLDOWN_CNT       200  /* TIM3 cycles (~400 ms at 500 Hz) */
+
+/* DRV8876 Bridge Modes */
+typedef enum {
+  BRIDGE_MODE_PROBE = 0,
+  BRIDGE_MODE_DRIVE,
+  BRIDGE_MODE_IDLE
+} bridge_mode_t;
 
 /* I2C Multi-Section Protocol */
 #define I2C_SECTION_CNT 16
@@ -183,17 +187,19 @@ void adc_start_slow_sequence(void);
 void drv8876_set_forward(void);
 void drv8876_set_reverse(void);
 void drv8876_set_break(void);
-void drv8876_set_coast_transition_probe(uint16_t probe_ticks);
-void drv8876_set_coast_load_probe(uint16_t probe_ticks);
-void process_transition_probe(void);
+void drv8876_set_bridge_probe(void);
+void drv8876_set_bridge_drive(void);
+void drv8876_set_bridge_idle(void);
 void process_load_probe(void);
 void process_section_state_machine(void);
 void process_mode_update(void);
 
 void i2c_receiver_init(void);
+void i2c_copy_section_list(void);
+int16_t find_neighbor_section_ids(void);
+int16_t get_unloaded_section_id(void);
 void i2c_tx_start(void);
 void i2c_tx_queue_from_section_state(void);
-int16_t find_neighbor_section_id(void);
 void I2C1_IRQHandler(void);
 
 void SysTick_Handler(void);
@@ -219,35 +225,40 @@ u8g2_t u8g2;
 /* Written: SysTick_Handler() | Read: (none, tracking/debug) */
 volatile unsigned long SysTickCount = 0;
 
-/* Current active driver mode character ('F', 'R', 'B', 'C') */
+/* Current active driver mode character ('F', 'R', 'B', 'P', 'I') */
 /* Written: drv8876_set_*() | Read: DMA1_Channel1_IRQHandler(), drawDisplay() */
-volatile char driver_mode_current_char = 'C';
+volatile char driver_mode_current_char = 'P';
 
 /* Requested driver mode character */
 /* Written: process_section_state_machine() | Read: process_mode_update() */
-volatile char driver_mode_requested_char = 'C';
+volatile char driver_mode_requested_char = 'P';
 
-/* Active drive direction ('F' or 'R') for drive states and predecessor inheritance */
-volatile char active_drive_direction = 'F';
+/* Active bridge mode */
+volatile bridge_mode_t bridge_mode = BRIDGE_MODE_PROBE;
 
-/* Current PWM duty cycle setpoint */
-/* Written: set_duty_by_var_pot() | Read: (none, tracking) */
-volatile uint16_t current_duty = 0;
+/* Alternating load probe phase (0: Forward 1-0, 1: Reverse 0-1) */
+volatile uint8_t load_probe_phase = 0;
 
 /* Current probe ticks for coast probing and minimum duty floor */
-/* Written: (none, constant default) | Read: process_mode_update(), drv8876_set_forward(), drv8876_set_reverse() */
+/* Written: (none, constant default) | Read: process_mode_update(), drv8876_set_*() */
 volatile uint16_t current_probe_ticks = 25;
 
-/* Calculated TIM3 duty cycle */
-/* Written: set_duty_by_var_pot() | Read: drv8876_set_forward(), drv8876_set_reverse(), process_mode_update(), drawDisplay() */
-volatile uint16_t tim3_duty = 0;
+/* Direction, duty, and train ID variables per COOP_STATE_MACHINE_SPEC */
+volatile char     intended_direction = 'F';
+volatile uint16_t intended_duty = 0;
+volatile uint16_t intended_train_id = 0;
 
-/* Transition detection flags */
-/* Written: process_transition_probe() | Read: drawDisplay() */
+volatile char     current_direction = 'F';
+volatile uint16_t current_duty = 0;
+volatile uint16_t train_id = 0;
+#define current_train_id train_id
+
+/* Mappings / aliases for compatibility */
+#define active_drive_direction current_direction
+#define tim3_duty              current_duty
+
+/* Transition seen flag (retained for debug/display compatibility) */
 volatile uint8_t is_transition_last_cycle = 0;
-
-/* Transition seen flag (T) */
-/* Written: drv8876_set_*(), process_transition_probe(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
 volatile uint8_t is_transition_seen = 0;
 
 /* Load detection flags */
@@ -255,31 +266,35 @@ volatile uint8_t is_transition_seen = 0;
 volatile uint8_t is_load_last_cycle = 0;
 
 /* Load seen flag (L) */
-/* Written: drv8876_set_*(), process_load_probe(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
+/* Written: process_load_probe(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
 volatile uint8_t is_load_seen = 0;
 
 /* DRV8876 fault detection flag */
-/* Written: EXTI4_15_IRQHandler(), process_transition_probe() | Read: process_transition_probe() */
+/* Written: EXTI4_15_IRQHandler() | Read: (debug) */
 volatile uint8_t is_fault = 0;
 
 /* Coast probe state machine state */
-/* Written: drv8876_set_coast_*() | Read: process_mode_update(), DMA1_Channel1_IRQHandler() */
-volatile uint8_t probe_state = PROBE_STATE_TRANSITION;
+volatile uint8_t probe_state = PROBE_STATE_LOAD;
 
 /* Track Section State Machine state */
 /* Written: section_state_machine_init(), process_section_state_machine() | Read: process_section_state_machine(), process_mode_update(), drawDisplay() */
 volatile section_state_t section_state = SECTION_STATE_EMPTY;
 
-/* Track Section State Machine debounce counter (D) */
-/* Written: section_state_machine_init(), process_section_state_machine() | Read: process_section_state_machine(), drawDisplay() */
-volatile uint16_t section_debounce_cnt = 0;
+/* Track Section State Machine timeout & debounce counters */
+volatile uint16_t section_state_wait_t_or_l_timeout = 0;
+volatile uint16_t section_state_drive_debounce_cnt = 0;
+volatile uint16_t section_state_cooldown_cnt = 0;
 
-/* Remote I2C section status table */
+/* Compatibility alias */
+#define section_debounce_cnt section_state_drive_debounce_cnt
+
+/* Remote I2C section status table and snapshot table */
 /* Written: i2c_receiver_init(), I2C1_IRQHandler() | Read: application, drawDisplay() */
 volatile struct i2c_section_struct i2c_section_list[I2C_SECTION_CNT];
+volatile struct i2c_section_struct i2c_prev_section_list[I2C_SECTION_CNT];
+volatile uint8_t i2c_section_wait_list[I2C_SECTION_CNT];
 
 /* Global Train Tracking Variables */
-volatile uint16_t train_id = 0;
 volatile uint16_t train_max_id = 0;
 
 /* Track Transition Topology */
@@ -296,8 +311,8 @@ struct section_transition_struct section_transition_list[SECTION_TRANSITION_CNT]
   { {2, 0}, {1, 0} }
 };
 
-/* Last neighbor section found by find_neighbor_section_id() */
-/* Written: find_neighbor_section_id() | Read: drawDisplay() */
+/* Last neighbor section found */
+/* Written: find_neighbor_section_ids() | Read: drawDisplay() */
 volatile int16_t last_neighbor_found = -1;
 
 /* I2C Transmitter Buffers and Flags */
@@ -591,7 +606,17 @@ void SWD_Enable(void)
 void section_state_machine_init(void)
 {
   section_state = SECTION_STATE_EMPTY;
-  section_debounce_cnt = 0;
+  section_state_wait_t_or_l_timeout = 0;
+  section_state_drive_debounce_cnt = 0;
+  bridge_mode = BRIDGE_MODE_PROBE;
+  load_probe_phase = 0;
+  for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
+  {
+    i2c_prev_section_list[i].status = I2C_STATUS_UNKNOWN;
+    i2c_prev_section_list[i].duty = 0;
+    i2c_prev_section_list[i].train_id = 0;
+    i2c_section_wait_list[i] = 0;
+  }
 }
 
 
@@ -679,13 +704,13 @@ void update_varpot_parameters(void)
 
 void process_varpot_state_machine(void)
 {
-  uint16_t prev_duty = tim3_duty;
-  char prev_dir = driver_mode_current_char;
+  uint16_t prev_duty = current_duty;
+  char prev_dir = current_direction;
 
-  /* Safety clamp to ensure tim3_duty never exceeds TIM3_ARR */
-  if ( tim3_duty > TIM3_ARR )
+  /* Safety clamp to ensure current_duty never exceeds TIM3_ARR */
+  if ( current_duty > TIM3_ARR )
   {
-    tim3_duty = TIM3_ARR;
+    current_duty = TIM3_ARR;
   }
 
   switch ( varpot_state )
@@ -693,11 +718,11 @@ void process_varpot_state_machine(void)
     case VARPOT_STATE_IDLE:
       if ( var_pot_state_machine_trigger == 1 )
       {
-        if ( varpot_direction != active_drive_direction )
+        if ( intended_direction != current_direction )
         {
           varpot_state = VARPOT_STATE_DIRECTION_CHANGE;
         }
-        else if ( tim3_duty != varpot_duty )
+        else if ( current_duty != intended_duty )
         {
           varpot_state = VARPOT_STATE_SPEED_CHANGE;
         }
@@ -709,63 +734,61 @@ void process_varpot_state_machine(void)
       break;
 
     case VARPOT_STATE_DIRECTION_CHANGE:
-      if ( tim3_duty > 0 )
+      if ( current_duty > 0 )
       {
-        if ( tim3_duty > VARPOT_SPEED_CHANGE_DELTA )
+        if ( current_duty > VARPOT_SPEED_CHANGE_DELTA )
         {
-          tim3_duty -= VARPOT_SPEED_CHANGE_DELTA;
+          current_duty -= VARPOT_SPEED_CHANGE_DELTA;
         }
         else
         {
-          tim3_duty = 0;
+          current_duty = 0;
         }
       }
       else
       {
-        /* tim3_duty is 0: safely update active drive direction and start speed change */
-        active_drive_direction = varpot_direction;
+        /* current_duty is 0: safely update active drive direction and start speed change */
+        current_direction = intended_direction;
         varpot_state = VARPOT_STATE_SPEED_CHANGE;
       }
       break;
 
     case VARPOT_STATE_SPEED_CHANGE:
-      if ( varpot_direction != active_drive_direction )
+      if ( intended_direction != current_direction )
       {
         varpot_state = VARPOT_STATE_DIRECTION_CHANGE;
       }
       else
       {
-        driver_mode_requested_char = active_drive_direction;
-
-        if ( tim3_duty < varpot_duty )
+        if ( current_duty < intended_duty )
         {
-          if ( (uint32_t)tim3_duty + VARPOT_SPEED_CHANGE_DELTA < varpot_duty )
+          if ( (uint32_t)current_duty + VARPOT_SPEED_CHANGE_DELTA < intended_duty )
           {
-            tim3_duty += VARPOT_SPEED_CHANGE_DELTA;
+            current_duty += VARPOT_SPEED_CHANGE_DELTA;
           }
           else
           {
-            tim3_duty = varpot_duty;
+            current_duty = intended_duty;
           }
         }
-        else if ( tim3_duty > varpot_duty )
+        else if ( current_duty > intended_duty )
         {
-          if ( tim3_duty - varpot_duty > VARPOT_SPEED_CHANGE_DELTA )
+          if ( current_duty - intended_duty > VARPOT_SPEED_CHANGE_DELTA )
           {
-            tim3_duty -= VARPOT_SPEED_CHANGE_DELTA;
+            current_duty -= VARPOT_SPEED_CHANGE_DELTA;
           }
           else
           {
-            tim3_duty = varpot_duty;
+            current_duty = intended_duty;
           }
         }
 
-        if ( tim3_duty > TIM3_ARR )
+        if ( current_duty > TIM3_ARR )
         {
-          tim3_duty = TIM3_ARR;
+          current_duty = TIM3_ARR;
         }
 
-        if ( tim3_duty == varpot_duty )
+        if ( current_duty == intended_duty )
         {
           var_pot_state_machine_trigger = 0;
           varpot_state = VARPOT_STATE_IDLE;
@@ -778,9 +801,8 @@ void process_varpot_state_machine(void)
       break;
   }
 
-  if ( tim3_duty != prev_duty || driver_mode_current_char != prev_dir )
+  if ( current_duty != prev_duty || current_direction != prev_dir )
   {
-    current_duty = tim3_duty;
     i2c_tx_queue_from_section_state();
   }
 }
@@ -908,46 +930,14 @@ void adc_start_slow_sequence(void)
 
 void drv8876_set_forward(void)
 {
-  driver_mode_current_char = 'F';
-  uint16_t duty = tim3_duty;
-  if ( duty < current_probe_ticks )
-    duty = current_probe_ticks;
-  if ( duty > TIM3_ARR )
-    duty = TIM3_ARR;
-
-#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
-  /* Forward (Drive / Coast): IN2 (CH1, PA6) = Low (4), IN1 (CH2, PA7) = PWM Mode 1 (6) */
-  TIM3->CCMR1 = (4 << TIM_CCMR1_OC1M_Pos) | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
-  TIM3->CCR1 = 0;
-  TIM3->CCR2 = duty;
-#else
-  /* Forward (Drive / Brake): IN1 (CH2, PA7) = High (5), IN2 (CH1, PA6) = PWM Mode 2 (7) */
-  TIM3->CCMR1 = (7 << TIM_CCMR1_OC1M_Pos) | (5 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
-  TIM3->CCR1 = duty;
-  TIM3->CCR2 = 0;
-#endif
+  current_direction = 'F';
+  drv8876_set_bridge_drive();
 }
 
 void drv8876_set_reverse(void)
 {
-  driver_mode_current_char = 'R';
-  uint16_t duty = tim3_duty;
-  if ( duty < current_probe_ticks )
-    duty = current_probe_ticks;
-  if ( duty > TIM3_ARR )
-    duty = TIM3_ARR;
-
-#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
-  /* Reverse (Drive / Coast): IN1 (CH2, PA7) = Low (4), IN2 (CH1, PA6) = PWM Mode 1 (6) */
-  TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | (4 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
-  TIM3->CCR1 = duty;
-  TIM3->CCR2 = 0;
-#else
-  /* Reverse (Drive / Brake): IN1 (CH2, PA7) = PWM Mode 2 (7), IN2 (CH1, PA6) = High (5) */
-  TIM3->CCMR1 = (5 << TIM_CCMR1_OC1M_Pos) | (7 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
-  TIM3->CCR1 = 0;
-  TIM3->CCR2 = duty;
-#endif
+  current_direction = 'R';
+  drv8876_set_bridge_drive();
 }
 
 void drv8876_set_break(void)
@@ -959,59 +949,72 @@ void drv8876_set_break(void)
   TIM3->CCR2 = 0;
 }
 
-void drv8876_set_coast_transition_probe(uint16_t probe_ticks)
+/*
+  H-Bridge Probe Mode:
+  Alternates between Forward Load Probe (1-0) and Reverse Load Probe (0-1) each cycle.
+*/
+void drv8876_set_bridge_probe(void)
 {
-  driver_mode_current_char = 'C';
-  probe_state = PROBE_STATE_TRANSITION;
-  if ( probe_ticks > TIM3_ARR )
-    probe_ticks = TIM3_ARR;
+  driver_mode_current_char = 'P';
+  bridge_mode = BRIDGE_MODE_PROBE;
 
-  /* Coast with Transition Probe: IN1 (CH2) and IN2 (CH1) in PWM Mode 1 (6), both pulse high */
-  TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
-  TIM3->CCR1 = probe_ticks;
-  TIM3->CCR2 = probe_ticks;
-}
-
-void drv8876_set_coast_load_probe(uint16_t probe_ticks)
-{
-  driver_mode_current_char = 'C';
-  probe_state = PROBE_STATE_LOAD;
-  if ( probe_ticks > TIM3_ARR )
-    probe_ticks = TIM3_ARR;
-
-  /* Coast with Load Probe: IN1 (CH2) pulses high, IN2 (CH1) = 0 */
-  TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
-  TIM3->CCR1 = 0;
-  TIM3->CCR2 = probe_ticks;
+  load_probe_phase = !load_probe_phase;
+  if ( load_probe_phase == 0 )
+  {
+    /* Phase 0: Forward Load Probe 1-0: IN1 (CH2, PA7) = PWM Mode 1, IN2 (CH1, PA6) = Low (4) */
+    TIM3->CCMR1 = (4 << TIM_CCMR1_OC1M_Pos) | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+    TIM3->CCR1 = 0;
+    TIM3->CCR2 = current_probe_ticks;
+  }
+  else
+  {
+    /* Phase 1: Reverse Load Probe 0-1: IN1 (CH2, PA7) = Low (4), IN2 (CH1, PA6) = PWM Mode 1 */
+    TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (4 << TIM_CCMR1_OC2M_Pos);
+    TIM3->CCR1 = current_probe_ticks;
+    TIM3->CCR2 = 0;
+  }
 }
 
 /*
-  Process transition probe analysis during coast mode.
-  Iterates through adc_sample_array to check if any sample exceeds TRANSITION_THRESHOLD.
-  Also incorporates fault detection status from EXTI.
-
-  Side Effects:
-    - Clears global `is_fault` flag (sets to 0).
-    - Updates global `is_transition_last_cycle`.
-    - Updates global `is_transition_seen` flag.
+  H-Bridge Drive Mode:
+  Drives active PWM with duty = current_duty in current_direction.
 */
-void process_transition_probe(void)
+void drv8876_set_bridge_drive(void)
 {
-  uint8_t sample_exceeded_threshold = 0;
-  for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
+  bridge_mode = BRIDGE_MODE_DRIVE;
+  uint16_t duty = current_duty;
+  if ( duty < current_probe_ticks )
+    duty = current_probe_ticks;
+  if ( duty > TIM3_ARR )
+    duty = TIM3_ARR;
+
+  if ( current_direction == 'R' )
   {
-    if ( adc_sample_array[i] > TRANSITION_THRESHOLD )
-    {
-      sample_exceeded_threshold = 1;
-      break;
-    }
+    driver_mode_current_char = 'R';
+    TIM3->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | (4 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC1PE;
+    TIM3->CCR1 = duty;
+    TIM3->CCR2 = 0;
   }
+  else
+  {
+    driver_mode_current_char = 'F';
+    TIM3->CCMR1 = (4 << TIM_CCMR1_OC1M_Pos) | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+    TIM3->CCR1 = 0;
+    TIM3->CCR2 = duty;
+  }
+}
 
-  uint8_t fault_detected = is_fault;
-  is_fault = 0; /* clear is_fault right after checking */
-
-  is_transition_last_cycle = (sample_exceeded_threshold || fault_detected) ? 1 : 0;
-  is_transition_seen = is_transition_last_cycle;
+/*
+  H-Bridge Idle Mode:
+  Duty = 0, no probe (DRV8876 Coast / Hi-Z).
+*/
+void drv8876_set_bridge_idle(void)
+{
+  driver_mode_current_char = 'I';
+  bridge_mode = BRIDGE_MODE_IDLE;
+  TIM3->CCMR1 = (4 << TIM_CCMR1_OC1M_Pos) | (4 << TIM_CCMR1_OC2M_Pos);
+  TIM3->CCR1 = 0;
+  TIM3->CCR2 = 0;
 }
 
 /*
@@ -1039,176 +1042,134 @@ void process_load_probe(void)
 }
 
 /*
-  Track Section State Machine next state calculation per README.md specification.
-  Evaluates transition detection (T = is_transition_seen), load detection (L = is_load_seen),
-  and debounce counter (D = section_debounce_cnt).
-  Sets driver_mode_requested_char accordingly.
+  Track Section State Machine next state calculation per COOP_STATE_MACHINE_SPEC.
 */
 void process_section_state_machine(void)
 {
   section_state_t prev_state = section_state;
-  uint8_t t = is_transition_seen;
-  uint8_t l = is_load_seen;
 
   switch ( section_state )
   {
     case SECTION_STATE_EMPTY:
-      if ( t == 1 )
+      bridge_mode = BRIDGE_MODE_PROBE;
+      if ( is_load_seen )
       {
-        section_state = SECTION_STATE_TRANSITION_WAIT;
-      }
-      else if ( l == 1 && t == 0 )
-      {
-        section_debounce_cnt = SECTION_NEDT;
-        section_state = SECTION_STATE_NOT_EMPTY_DEBOUNCE;
-      }
-      break;
-
-    case SECTION_STATE_TRANSITION_WAIT:
-      if ( t == 0 )
-      {
-        section_debounce_cnt = SECTION_TDT;
-        section_state = SECTION_STATE_TRANSITION_DEBOUNCE;
-      }
-      break;
-
-    case SECTION_STATE_TRANSITION_DEBOUNCE:
-      if ( t == 1 )
-      {
-        section_state = SECTION_STATE_TRANSITION_WAIT;
-      }
-      else if ( t == 0 )
-      {
-        if ( section_debounce_cnt > 0 )
+        i2c_copy_section_list();
+        if ( find_neighbor_section_ids() != 0 )
         {
-          section_debounce_cnt--;
+          section_state_wait_t_or_l_timeout = SECTION_STATE_TRANSITION_TIMEOUT;
+          bridge_mode = BRIDGE_MODE_IDLE;
+          section_state = SECTION_STATE_WAIT_TRANSITION_OR_LOAD;
         }
-        if ( section_debounce_cnt == 0 )
+        else
         {
-          section_state = SECTION_STATE_PREPARE_DRIVE;
-        }
-      }
-      break;
-
-    case SECTION_STATE_NOT_EMPTY_DEBOUNCE:
-      if ( t == 1 )
-      {
-        section_state = SECTION_STATE_TRANSITION_WAIT;
-      }
-      else if ( t == 0 )
-      {
-        if ( section_debounce_cnt > 0 )
-        {
-          section_debounce_cnt--;
-        }
-        if ( section_debounce_cnt == 0 )
-        {
+          /* New train placed on empty track */
           train_max_id++;
-          train_id = train_max_id;
-          section_state = SECTION_STATE_PREPARE_DRIVE;
+          current_train_id = train_max_id;
+          intended_train_id = current_train_id;
+          current_direction = varpot_direction;
+          current_duty = 0;
+          intended_direction = varpot_direction;
+          intended_duty = varpot_duty;
+          var_pot_state_machine_trigger = 1;
+          bridge_mode = BRIDGE_MODE_DRIVE;
+          section_state = SECTION_STATE_DRIVE;
         }
       }
       break;
 
-    case SECTION_STATE_PREPARE_DRIVE:
-      is_transition_seen = 0;
-      section_state = SECTION_STATE_DRIVE;
+    case SECTION_STATE_WAIT_TRANSITION_OR_LOAD:
+      bridge_mode = BRIDGE_MODE_IDLE;
+      if ( section_state_wait_t_or_l_timeout == 0 )
+      {
+        /* Fallback: timeout waiting for neighbor to unload, treat as new train */
+        train_max_id++;
+        current_train_id = train_max_id;
+        intended_train_id = current_train_id;
+        current_direction = varpot_direction;
+        current_duty = 0;
+        intended_direction = varpot_direction;
+        intended_duty = varpot_duty;
+        var_pot_state_machine_trigger = 1;
+        bridge_mode = BRIDGE_MODE_DRIVE;
+        section_state = SECTION_STATE_DRIVE;
+      }
+      else
+      {
+        int16_t sec_id = get_unloaded_section_id();
+        if ( sec_id >= 0 )
+        {
+          /* Takeover from unloaded neighbor */
+          current_train_id = i2c_prev_section_list[sec_id].train_id;
+          intended_train_id = current_train_id;
+          current_duty = i2c_prev_section_list[sec_id].duty;
+          intended_duty = current_duty;
+          current_direction = (i2c_prev_section_list[sec_id].status == I2C_STATUS_REVERSE) ? 'R' : 'F';
+          intended_direction = current_direction;
+          var_pot_state_machine_trigger = 0;
+          varpot_state = VARPOT_STATE_IDLE;
+          bridge_mode = BRIDGE_MODE_DRIVE;
+          section_state = SECTION_STATE_DRIVE;
+        }
+        else
+        {
+          section_state_wait_t_or_l_timeout--;
+        }
+      }
       break;
 
     case SECTION_STATE_DRIVE:
-      if ( l == 0 )
+      bridge_mode = BRIDGE_MODE_DRIVE;
+      if ( !is_load_seen )
       {
-        section_debounce_cnt = SECTION_LDT;
+        section_state_drive_debounce_cnt = SECTION_STATE_DRIVE_DEBOUNCE_CNT;
         section_state = SECTION_STATE_DRIVE_DEBOUNCE;
       }
       break;
 
     case SECTION_STATE_DRIVE_DEBOUNCE:
-      if ( l == 1 )
+      bridge_mode = BRIDGE_MODE_DRIVE;
+      if ( is_load_seen )
       {
         section_state = SECTION_STATE_DRIVE;
       }
-      else if ( l == 0 )
+      else
       {
-        if ( section_debounce_cnt > 0 )
+        if ( section_state_drive_debounce_cnt == 0 )
         {
-          section_debounce_cnt--;
+          /* Section cleared, enter cooldown with bridge idle (no load testing) */
+          current_train_id = 0;
+          intended_train_id = 0;
+          current_duty = 0;
+          intended_duty = 0;
+          bridge_mode = BRIDGE_MODE_IDLE;
+          section_state_cooldown_cnt = SECTION_STATE_COOLDOWN_CNT;
+          section_state = SECTION_STATE_COOLDOWN;
         }
-        if ( section_debounce_cnt == 0 )
+        else
         {
-          section_state = SECTION_STATE_PREPARE_EMPTY;
+          section_state_drive_debounce_cnt--;
         }
       }
       break;
 
-    case SECTION_STATE_PREPARE_EMPTY:
-      is_transition_seen = 0;
-      is_load_seen = 0;
-      train_id = 0;
-      section_state_entry_enter_cnt++;
-      section_state = SECTION_STATE_EMPTY;
+    case SECTION_STATE_COOLDOWN:
+      bridge_mode = BRIDGE_MODE_IDLE;
+      if ( section_state_cooldown_cnt == 0 )
+      {
+        section_state_entry_enter_cnt++;
+        bridge_mode = BRIDGE_MODE_PROBE;
+        section_state = SECTION_STATE_EMPTY;
+      }
+      else
+      {
+        section_state_cooldown_cnt--;
+      }
       break;
 
     default:
       section_state = SECTION_STATE_EMPTY;
-      section_debounce_cnt = 0;
-      break;
-  }
-
-  if ( section_state == SECTION_STATE_TRANSITION_WAIT &&
-       (prev_state == SECTION_STATE_EMPTY || prev_state == SECTION_STATE_NOT_EMPTY_DEBOUNCE) )
-  {
-    int16_t neighbor_sec = find_neighbor_section_id();
-    if ( neighbor_sec >= 0 && neighbor_sec < I2C_SECTION_CNT &&
-         i2c_section_list[neighbor_sec].train_id != 0 )
-    {
-      train_id = i2c_section_list[neighbor_sec].train_id;
-      tim3_duty = i2c_section_list[neighbor_sec].duty;
-      if ( tim3_duty > TIM3_ARR )
-        tim3_duty = TIM3_ARR;
-      active_drive_direction = (i2c_section_list[neighbor_sec].status == I2C_STATUS_REVERSE) ? 'R' : 'F';
-      var_pot_state_machine_trigger = 0;
-      varpot_state = VARPOT_STATE_IDLE;
-    }
-    else
-    {
-      train_max_id++;
-      train_id = train_max_id;
-      active_drive_direction = varpot_direction;
-      var_pot_state_machine_trigger = 1;
-    }
-  }
-
-  if ( train_id != 0 && (section_state == SECTION_STATE_DRIVE || section_state == SECTION_STATE_DRIVE_DEBOUNCE || section_state == SECTION_STATE_PREPARE_DRIVE) )
-  {
-    for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
-    {
-      if ( i == device_id ) continue;
-      if ( i2c_section_list[i].train_id == train_id &&
-           i2c_section_list[i].status != I2C_STATUS_EMPTY &&
-           i2c_section_list[i].status != I2C_STATUS_UNKNOWN )
-      {
-        section_state = SECTION_STATE_PREPARE_EMPTY;
-        break;
-      }
-    }
-  }
-
-  /* Translate section state to requested TIM3 driver mode */
-  switch ( section_state )
-  {
-    case SECTION_STATE_EMPTY:
-    case SECTION_STATE_PREPARE_EMPTY:
-    case SECTION_STATE_TRANSITION_WAIT:
-    case SECTION_STATE_TRANSITION_DEBOUNCE:
-    case SECTION_STATE_NOT_EMPTY_DEBOUNCE:
-      driver_mode_requested_char = 'C';
-      break;
-
-    case SECTION_STATE_PREPARE_DRIVE:
-    case SECTION_STATE_DRIVE:
-    case SECTION_STATE_DRIVE_DEBOUNCE:
-      driver_mode_requested_char = active_drive_direction;
+      bridge_mode = BRIDGE_MODE_PROBE;
       break;
   }
 
@@ -1219,93 +1180,28 @@ void process_section_state_machine(void)
 }
 
 /*
-  Process requested or current driver mode updates (Forward, Reverse, Break, Coast / Probing).
+  Process bridge mode updates.
   Called during slow ADC conversion completion in DMA1_Channel1_IRQHandler.
-
-  Global Inputs:
-    - driver_mode_requested_char: Requested motor driver mode ('F', 'R', 'B', 'C')
-    - driver_mode_current_char: Active motor driver mode
-    - section_state: Current block/section state
-    - probe_state: Current probe state (transition vs load)
-    - current_probe_ticks: Probe tick duration
-    - tim3_duty: Target PWM duty cycle for Timer 3
-
-  Side Effects:
-    - Updates motor driver PWM/CCMR settings via drv8876_set_*().
-    - Updates active driver mode and probe state machine.
 */
 void process_mode_update(void)
 {
-  /* Check if a mode change is requested */
-  if ( driver_mode_requested_char != driver_mode_current_char )
+  switch ( bridge_mode )
   {
-    if ( driver_mode_requested_char == 'F' )
-    {
-      drv8876_set_forward();
-    }
-    else if ( driver_mode_requested_char == 'R' )
-    {
-      drv8876_set_reverse();
-    }
-    else if ( driver_mode_requested_char == 'B' )
-    {
-      drv8876_set_break();
-    }
-    else if ( driver_mode_requested_char == 'C' )
-    {
-      if ( section_state == SECTION_STATE_TRANSITION_WAIT || section_state == SECTION_STATE_TRANSITION_DEBOUNCE )
-      {
-        drv8876_set_coast_transition_probe(current_probe_ticks);
-      }
-      else
-      {
-        drv8876_set_coast_transition_probe(current_probe_ticks);
-      }
-    }
-  }
-  else
-  {
-    if ( driver_mode_current_char == 'F' )
-    {
-      uint16_t duty = tim3_duty;
-      if ( duty < current_probe_ticks ) duty = current_probe_ticks;
-      if ( duty > TIM3_ARR ) duty = TIM3_ARR;
-#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
-      TIM3->CCR2 = duty;
-#else
-      TIM3->CCR1 = duty;
-#endif
-    }
-    else if ( driver_mode_current_char == 'R' )
-    {
-      uint16_t duty = tim3_duty;
-      if ( duty < current_probe_ticks ) duty = current_probe_ticks;
-      if ( duty > TIM3_ARR ) duty = TIM3_ARR;
-#if DRV8876_PWM_MODE == PWM_MODE_DRIVE_COAST
-      TIM3->CCR1 = duty;
-#else
-      TIM3->CCR2 = duty;
-#endif
-    }
-    else if ( driver_mode_current_char == 'C' )
-    {
-      /* Already in Coast mode: process probe state machine alternation or forced transition probe */
-      if ( section_state == SECTION_STATE_TRANSITION_WAIT || section_state == SECTION_STATE_TRANSITION_DEBOUNCE )
-      {
-        drv8876_set_coast_transition_probe(current_probe_ticks);
-      }
-      else
-      {
-        if ( probe_state == PROBE_STATE_TRANSITION )
-        {
-          drv8876_set_coast_load_probe(current_probe_ticks);
-        }
-        else
-        {
-          drv8876_set_coast_transition_probe(current_probe_ticks);
-        }
-      }
-    }
+    case BRIDGE_MODE_PROBE:
+      drv8876_set_bridge_probe();
+      break;
+
+    case BRIDGE_MODE_DRIVE:
+      drv8876_set_bridge_drive();
+      break;
+
+    case BRIDGE_MODE_IDLE:
+      drv8876_set_bridge_idle();
+      break;
+
+    default:
+      drv8876_set_bridge_probe();
+      break;
   }
 }
 
@@ -1332,11 +1228,12 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   {
     copy_samples_to_display();
     
-    if ( driver_mode_current_char == 'C' && probe_state == PROBE_STATE_TRANSITION )
+    if ( bridge_mode == BRIDGE_MODE_IDLE )
     {
-      process_transition_probe();
+      is_load_last_cycle = 0;
+      is_load_seen = 0;
     }
-    else if ( driver_mode_current_char == 'F' || driver_mode_current_char == 'R' || driver_mode_current_char == 'C' )
+    else
     {
       process_load_probe();
     }
@@ -1350,6 +1247,12 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
     refint = adc_slow_values[1];
 
     update_varpot_parameters();
+    if ( var_pot_state_machine_trigger == 1 )
+    {
+      intended_direction = varpot_direction;
+      intended_duty = varpot_duty;
+    }
+
     process_varpot_state_machine();
     process_section_state_machine();
     process_mode_update();
@@ -1441,20 +1344,37 @@ void i2c_store_section_status(uint8_t sec_id, uint8_t status, uint16_t duty, uin
 }
 
 /*
-  Find neighboring section index using transition matching topology.
-  Returns section index (0..15) or -1 if no neighbor section found.
+  Copy i2c_section_list to i2c_prev_section_list
 */
-int16_t find_neighbor_section_id(void)
+void i2c_copy_section_list(void)
 {
-  int16_t result = -1;
+  for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
+  {
+    i2c_prev_section_list[i] = i2c_section_list[i];
+  }
+}
+
+/*
+  Find all neighboring sections that currently have a train in i2c_prev_section_list.
+  Assigns true (1) to i2c_section_wait_list[sec_id] for each matching neighbor.
+  Returns the count of matching neighbors (0 if none found).
+*/
+int16_t find_neighbor_section_ids(void)
+{
+  int16_t found_cnt = 0;
+
+  for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
+  {
+    i2c_section_wait_list[i] = 0;
+  }
 
   if ( device_id >= SECTION_TRANSITION_CNT )
   {
     last_neighbor_found = -1;
-    return -1;
+    return 0;
   }
 
-  /* Search forward/neighbor matching out-transitions of other sections with in-transitions of current section */
+  /* Search matching out-transitions of other sections with in-transitions of current section */
   for ( uint8_t sec_id = 0; sec_id < SECTION_TRANSITION_CNT; sec_id++ )
   {
     if ( sec_id == device_id ) continue;
@@ -1469,18 +1389,22 @@ int16_t find_neighbor_section_id(void)
         uint8_t tin = section_transition_list[device_id].in[i];
         if ( tin != 0 && tin == tout )
         {
-          if ( i2c_section_list[sec_id].status != I2C_STATUS_EMPTY && i2c_section_list[sec_id].train_id != 0 )
+          if ( i2c_prev_section_list[sec_id].status != I2C_STATUS_EMPTY &&
+               i2c_prev_section_list[sec_id].train_id != 0 )
           {
-            result = (int16_t)sec_id;
-            last_neighbor_found = result;
-            return result;
+            if ( i2c_section_wait_list[sec_id] == 0 )
+            {
+              i2c_section_wait_list[sec_id] = 1;
+              last_neighbor_found = (int16_t)sec_id;
+              found_cnt++;
+            }
           }
         }
       }
     }
   }
 
-  /* Fallback / reverse search: match neighbor in-transitions with current section out-transitions */
+  /* Also search reverse: match neighbor in-transitions with current section out-transitions */
   for ( uint8_t sec_id = 0; sec_id < SECTION_TRANSITION_CNT; sec_id++ )
   {
     if ( sec_id == device_id ) continue;
@@ -1495,18 +1419,47 @@ int16_t find_neighbor_section_id(void)
         uint8_t tout_curr = section_transition_list[device_id].out[i];
         if ( tout_curr != 0 && tout_curr == tin_neigh )
         {
-          if ( i2c_section_list[sec_id].status != I2C_STATUS_EMPTY && i2c_section_list[sec_id].train_id != 0 )
+          if ( i2c_prev_section_list[sec_id].status != I2C_STATUS_EMPTY &&
+               i2c_prev_section_list[sec_id].train_id != 0 )
           {
-            result = (int16_t)sec_id;
-            last_neighbor_found = result;
-            return result;
+            if ( i2c_section_wait_list[sec_id] == 0 )
+            {
+              i2c_section_wait_list[sec_id] = 1;
+              last_neighbor_found = (int16_t)sec_id;
+              found_cnt++;
+            }
           }
         }
       }
     }
   }
 
-  last_neighbor_found = -1;
+  if ( found_cnt == 0 )
+  {
+    last_neighbor_found = -1;
+  }
+  return found_cnt;
+}
+
+/*
+  Return the section id of an observed neighbor whose train has just disappeared/unloaded.
+  Returns sec_id (0..I2C_SECTION_CNT-1) or -1 if no section unloaded yet.
+*/
+int16_t get_unloaded_section_id(void)
+{
+  for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
+  {
+    if ( i2c_section_wait_list[i] != 0 )
+    {
+      if ( i2c_section_list[i].train_id == 0 )
+      {
+        if ( i2c_prev_section_list[i].train_id != 0 )
+        {
+          return (int16_t)i;
+        }
+      }
+    }
+  }
   return -1;
 }
 
@@ -1538,15 +1491,12 @@ void i2c_tx_queue_from_section_state(void)
   switch ( section_state )
   {
     case SECTION_STATE_EMPTY:
-    case SECTION_STATE_PREPARE_EMPTY:
-    case SECTION_STATE_TRANSITION_WAIT:
-    case SECTION_STATE_TRANSITION_DEBOUNCE:
-    case SECTION_STATE_NOT_EMPTY_DEBOUNCE:
+    case SECTION_STATE_WAIT_TRANSITION_OR_LOAD:
+    case SECTION_STATE_COOLDOWN:
       status = I2C_STATUS_EMPTY;
       duty = 0;
       break;
 
-    case SECTION_STATE_PREPARE_DRIVE:
     case SECTION_STATE_DRIVE:
     case SECTION_STATE_DRIVE_DEBOUNCE:
       duty = current_duty;
@@ -1556,7 +1506,7 @@ void i2c_tx_queue_from_section_state(void)
       }
       else
       {
-        status = (active_drive_direction == 'R') ? I2C_STATUS_REVERSE : I2C_STATUS_FORWARD;
+        status = (current_direction == 'R') ? I2C_STATUS_REVERSE : I2C_STATUS_FORWARD;
       }
       break;
 
@@ -1566,7 +1516,7 @@ void i2c_tx_queue_from_section_state(void)
       break;
   }
 
-  i2c_store_section_status(device_id, status, duty, train_id);
+  i2c_store_section_status(device_id, status, duty, current_train_id);
 
   __disable_irq();
 
@@ -1773,13 +1723,9 @@ const char *get_section_state_name(section_state_t state)
   switch ( state )
   {
     case SECTION_STATE_EMPTY: return "EMPTY";
-    case SECTION_STATE_TRANSITION_WAIT: return "TR_WAIT";
-    case SECTION_STATE_TRANSITION_DEBOUNCE: return "TR_DBNC";
-    case SECTION_STATE_NOT_EMPTY_DEBOUNCE: return "NE_DBNC";
-    case SECTION_STATE_PREPARE_DRIVE: return "PREP_DRV";
+    case SECTION_STATE_WAIT_TRANSITION_OR_LOAD: return "WAIT_TR";
     case SECTION_STATE_DRIVE: return "DRIVE";
     case SECTION_STATE_DRIVE_DEBOUNCE: return "DR_DBNC";
-    case SECTION_STATE_PREPARE_EMPTY: return "PREP_EMP";
     default: return "UNKNOWN";
   }
 }
@@ -1838,18 +1784,28 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 64, 20, "Mx:");
   u8g2_DrawStr(&u8g2, 84, 20, u8x8_u16toa(sample_max, 4));
 
-  /* Line 3: Track Section State Machine state, debounce counter, and probe flags */
+  /* Line 3: Track Section State Machine state, debounce/timeout counter, and probe flags */
   char flags_str[5] = {
-    is_transition_last_cycle ? 't' : ' ',
-    is_transition_seen ? 'T' : ' ',
+    ' ',
+    ' ',
     is_load_last_cycle ? 'l' : ' ',
     is_load_seen ? 'L' : ' ',
     0
   };
+  uint16_t disp_cnt = 0;
+  if ( section_state == SECTION_STATE_WAIT_TRANSITION_OR_LOAD )
+  {
+    disp_cnt = section_state_wait_t_or_l_timeout;
+  }
+  else if ( section_state == SECTION_STATE_DRIVE_DEBOUNCE )
+  {
+    disp_cnt = section_state_drive_debounce_cnt;
+  }
+
   u8g2_DrawStr(&u8g2, 0, 30, "S:");
   u8g2_DrawStr(&u8g2, 12, 30, get_section_state_name(section_state));
-  u8g2_DrawStr(&u8g2, 66, 30, "D:");
-  u8g2_DrawStr(&u8g2, 78, 30, u8x8_u16toa(section_debounce_cnt, 2));
+  u8g2_DrawStr(&u8g2, 60, 30, "D:");
+  u8g2_DrawStr(&u8g2, 72, 30, u8x8_u16toa(disp_cnt, 3));
   u8g2_DrawStr(&u8g2, 96, 30, flags_str);
 
   /* Separator line between status text and waveform graph */

@@ -2,102 +2,78 @@
 
 ![Train Controller Schematic and PCB](train_ctrl_sch_pcb.jpg)
 
-# Track Section State Machine
+# Track Section State Machine (Cooperative State Machine)
 
-By reset / during init phase assign state SECTION_STATE_EMPTY and set D to zero.
+By reset / during init phase assign state SECTION_STATE_EMPTY.
 
-Next state calculation shall happen at the end of ADC sampling and analysis, exact
-sequence is:
- 1. New TIM3 cycle starts with the given mode and triggers ADC sampling
- 2. ADC sampling happens, including sampling of var pot and refint
- 3. ADC sampling analysis, depending on the current mode, T&L, T or L are derived
+Next state calculation happens at the end of ADC sampling and analysis:
+ 1. New TIM3 cycle starts with the given bridge mode (Probe, Drive, Idle) and triggers ADC sampling
+ 2. ADC sampling runs: fast CH3 shunt current sampling (128 samples) and slow ADC (varpot, VREFINT)
+ 3. In Probe and Drive modes, `is_load_seen` is evaluated against `LOAD_THRESHOLD` (300). In Idle mode, ADC current sense is ignored.
  4. Next section state is calculated (see below)
 
-"PREPARE" states are required to update the input variables accordingly (however they might be redundant)
+## H-Bridge Modes
+  - **Bridge Probe Mode**: Duty = probe_duty (25 ticks). Alternates between Forward (1-0) and Reverse (0-1) load probes each cycle. `is_load_seen` flag is calculated.
+  - **Bridge Drive Mode**: Active PWM drive with duty = current_duty in current_direction. `is_load_seen` flag is calculated.
+  - **Bridge Idle Mode**: Duty = 0, no probe (both outputs low/Hi-Z Coast). `is_load_seen` flag ignored.
 
-## Inputs
+## Constants & Variables
+  - `SECTION_STATE_TRANSITION_TIMEOUT = 500`: Timeout waiting for neighbor section to unload (~1 s at 500 Hz).
+  - `SECTION_STATE_DRIVE_DEBOUNCE_CNT = 4`: Load removed debounce time (~8 ms at 500 Hz).
+  - `section_state_wait_t_or_l_timeout`: Timeout counter for `WAIT_TRANSITION_OR_LOAD`.
+  - `section_state_drive_debounce_cnt`: Debounce counter for `DRIVE_DEBOUNCE`.
 
- - "is_transition_seen": T (boolean, values 0 and 1)
- - "is_load_seen": L (boolean, values 0 and 1)
+## States and Transitions
 
-## Internal Counter
+### SECTION_STATE_EMPTY
+Mode: Bridge Probe Mode
+ - If `!is_load_seen`: stay in `SECTION_STATE_EMPTY`.
+ - If `is_load_seen`:
+   - Copy `i2c_section_list` to `i2c_prev_section_list` (`i2c_copy_section_list()`).
+   - If `find_neighbor_section_ids() != 0`:
+     - Assign `section_state_wait_t_or_l_timeout = SECTION_STATE_TRANSITION_TIMEOUT`
+     - Set Bridge Idle Mode
+     - Goto `SECTION_STATE_WAIT_TRANSITION_OR_LOAD`
+   - Else (new train placed on track):
+     - Create new `train_id` (`train_max_id++`)
+     - Set `current_duty = 0`, `current_direction = varpot_direction`
+     - Set `intended_duty = varpot_duty`, `intended_direction = varpot_direction`
+     - Trigger varpot state machine ramp
+     - Set Bridge Drive Mode
+     - Goto `SECTION_STATE_DRIVE`
 
- - dbounce_cnt: D (uint16_t)
+### SECTION_STATE_WAIT_TRANSITION_OR_LOAD
+Mode: Bridge Idle Mode (Hi-Z, non-interfering)
+ - If `sec_id = get_unloaded_section_id()` >= 0:
+   - Take over `train_id`, `duty`, and `direction` from `i2c_prev_section_list[sec_id]`
+   - Set Bridge Drive Mode
+   - Goto `SECTION_STATE_DRIVE`
+ - Else if `section_state_wait_t_or_l_timeout == 0`:
+   - Fallback: create new `train_id`, apply var pot duty/direction
+   - Set Bridge Drive Mode
+   - Goto `SECTION_STATE_DRIVE`
+ - Else:
+   - Decrement `section_state_wait_t_or_l_timeout--`
+   - Stay in `SECTION_STATE_WAIT_TRANSITION_OR_LOAD`
 
-## Constants
+### SECTION_STATE_DRIVE
+Mode: Bridge Drive Mode
+ - If `is_load_seen`: stay in `SECTION_STATE_DRIVE`.
+ - If `!is_load_seen`:
+   - Assign `section_state_drive_debounce_cnt = SECTION_STATE_DRIVE_DEBOUNCE_CNT`
+   - Goto `SECTION_STATE_DRIVE_DEBOUNCE`
 
- - transition debounce time, TDT = 6 (TIM3 cycles)
- - load removed debounce time, LDT = 70 (TIM3 cycles)
- - not-empty debounce time, NEDT = 16 (TIM3 cycles)
-
-## Output
-
-TIM3 modes:
-  - "Coast with transition and load probe": Updates inputs T and L
-  - "Coast with transition probe": Updates input T
-  - "Drive": Updates input L, includes full stop mode, forward and reverse
-  
-
-  
- 
-
-## SECTION_STATE_EMPTY
-
-TIM3 mode: "Coast with transition and load probe"
- 
- - if T==1, goto SECTION_STATE_TRANSITION_WAIT, change TIM3 mode to "Coast with transition probe"
- - if L == 1 && T == 0, goto SECTION_STATE_NOT_EMPTY_DEBOUNCE, assign NEDT to D, keep TIM3 mode "Coast with transition and load probe"
- - if T==0 && L==0, stay in same state
-
-## SECTION_STATE_TRANSITION_WAIT
- 
-TIM3 must be in "Coast with transition probe" mode
- 
- - if T==0, goto SECTION_STATE_TRANSITION_DEBOUNCE, assign TDT to D
- - if T==1, stay in same state
-
-##  SECTION_STATE_TRANSITION_DEBOUNCE
-
-TIM3 must be in "Coast with transition probe" mode
-
- - if T==1, goto SECTION_STATE_TRANSITION_WAIT
- - if T==0 && D > 0, stay in same state, decrement D
- - if T==0 && D==0, perform neighbor train ID takeover (`find_neighbor_section_id()`) or fallback create new train ID (`train_max_id++; train_id = train_max_id`), goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
-
-## SECTION_STATE_NOT_EMPTY_DEBOUNCE
-
-TIM3 must be in "Coast with transition probe" mode
-
- - if T==1, goto SECTION_STATE_TRANSITION_WAIT
- - if T==0 && D > 0, stay in same state, decrement D
- - if T==0 && D==0, create new train ID (`train_max_id++; train_id = train_max_id`), goto SECTION_STATE_PREPARE_DRIVE, change TIM3 mode to "Drive"
-
-## SECTION_STATE_PREPARE_DRIVE
-
-TIM3 must be in "Drive" mode.
-
-Without condition, goto SECTION_STATE_DRIVE.
-
-## SECTION_STATE_DRIVE
-
-TIM3 must be in "Drive" mode.
-
- - if L == 1 stay in same state
- - if L == 0, goto SECTION_STATE_DRIVE_DEBOUNCE, assign LDT to D
- 
-## SECTION_STATE_DRIVE_DEBOUNCE
- 
-TIM3 must be in "Drive" mode.
-
- - if L==1, goto SECTION_STATE_DRIVE
- - if L==0 && D > 0, stay in same state, decrement D
- - if L==0 && D==0, goto SECTION_STATE_PREPARE_EMPTY, set TIM3 mode: "Coast with transition and load probe"
- 
-## SECTION_STATE_PREPARE_EMPTY
-
-TIM3 must be in "Coast with transition and load probe" mode.
-
-Without condition, goto SECTION_STATE_EMPTY. Increments `section_state_entry_enter_cnt`.
+### SECTION_STATE_DRIVE_DEBOUNCE
+Mode: Bridge Drive Mode
+ - If `is_load_seen`: goto `SECTION_STATE_DRIVE`.
+ - If `section_state_drive_debounce_cnt == 0`:
+   - Clear section status (`train_id = 0`, `duty = 0`)
+   - Send I2C broadcast (informs neighbor that section has unloaded)
+   - Set Bridge Probe Mode
+   - Goto `SECTION_STATE_EMPTY`
+ - Else:
+   - Decrement `section_state_drive_debounce_cnt--`
+   - Stay in `SECTION_STATE_DRIVE_DEBOUNCE`
 
 
 # I2C Message

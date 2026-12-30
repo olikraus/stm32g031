@@ -8,42 +8,29 @@ digraph section_state_machine {
     node [shape=box, style="rounded,filled", fillcolor=lightblue, fontname="Arial", fontsize=12];
     edge [fontname="Arial", fontsize=10];
 
-    EMPTY [label="SECTION_STATE_EMPTY\\nMode: Coast (T&L probe)\\n- train_id = 0", fillcolor=lightyellow];
-    TRANS_WAIT [label="SECTION_STATE_TRANSITION_WAIT\\nMode: Coast (T probe)\\n- Takeover train_id from neighbor\\n  (fallback: create new train_id)", fillcolor=lightcyan];
-    TRANS_DEB [label="SECTION_STATE_TRANSITION_DEBOUNCE\\nMode: Coast (T probe)\\n- Decrement debounce D (TDT=2)", fillcolor=lightcyan];
-    NE_DEB [label="SECTION_STATE_NOT_EMPTY_DEBOUNCE\\nMode: Coast (T probe)\\n- Decrement debounce D (NEDT=4)", fillcolor=lightcyan];
-    PREP_DRIVE [label="SECTION_STATE_PREPARE_DRIVE\\nMode: Drive", fillcolor=lightgreen];
+    EMPTY [label="SECTION_STATE_EMPTY\\nMode: Probe (Alternating 1-0 / 0-1)\\n- current_train_id = 0", fillcolor=lightyellow];
+    WAIT_TR [label="SECTION_STATE_WAIT_TRANSITION_OR_LOAD\\nMode: Idle (Hi-Z)\\n- Observe neighbor in wait_list\\n- Timeout: 700 (~1.4s)", fillcolor=lightcyan];
     DRIVE [label="SECTION_STATE_DRIVE\\nMode: Drive\\n- Send train_id & duty", fillcolor=lightgreen];
-    DRIVE_DEB [label="SECTION_STATE_DRIVE_DEBOUNCE\\nMode: Drive\\n- Decrement debounce D (LDT=10)", fillcolor=lightgreen];
-    PREP_EMPTY [label="SECTION_STATE_PREPARE_EMPTY\\nMode: Coast (T&L probe)\\n- Clear train_id = 0\\n- entry_enter_cnt++\\n- Reset flags", fillcolor=lightyellow];
+    DRIVE_DEB [label="SECTION_STATE_DRIVE_DEBOUNCE\\nMode: Drive\\n- Debounce: 10 cycles (~20ms)", fillcolor=lightgreen];
+    COOLDOWN [label="SECTION_STATE_COOLDOWN\\nMode: Idle (Hi-Z)\\n- Cooldown: 200 cycles (~400ms)\\n- train_id = 0, broadcast empty", fillcolor=orange];
 
-    EMPTY -> TRANS_WAIT [label="T == 1\\n[Takeover train_id / create]"];
-    EMPTY -> NE_DEB [label="L == 1 && T == 0\\n[D = NEDT (4)]"];
-    EMPTY -> EMPTY [label="T == 0 && L == 0"];
+    EMPTY -> EMPTY [label="!is_load_seen"];
+    EMPTY -> WAIT_TR [label="is_load_seen && neighbors_found\\n[Snapshot I2C list, Idle bridge]"];
+    EMPTY -> DRIVE [label="is_load_seen && !neighbors_found\\n[Create new train_id]"];
 
-    TRANS_WAIT -> TRANS_DEB [label="T == 0\\n[D = TDT (2)]"];
-    TRANS_WAIT -> TRANS_WAIT [label="T == 1"];
+    WAIT_TR -> DRIVE [label="sec_id = get_unloaded_section_id() >= 0\\n[Takeover train_id, duty, dir]"];
+    WAIT_TR -> DRIVE [label="timeout == 0\\n[Fallback: create new train_id]"];
+    WAIT_TR -> WAIT_TR [label="timeout > 0 && sec_id < 0\\n[timeout--]"];
 
-    TRANS_DEB -> TRANS_WAIT [label="T == 1\\n[Retain train_id]"];
-    TRANS_DEB -> PREP_DRIVE [label="T == 0 && D == 0"];
-    TRANS_DEB -> TRANS_DEB [label="T == 0 && D > 0\\n[D--]"];
+    DRIVE -> DRIVE [label="is_load_seen"];
+    DRIVE -> DRIVE_DEB [label="!is_load_seen\\n[debounce = 10]"];
 
-    NE_DEB -> TRANS_WAIT [label="T == 1\\n[Takeover train_id / create]"];
-    NE_DEB -> PREP_DRIVE [label="T == 0 && D == 0\\n[Create new train_id]"];
-    NE_DEB -> NE_DEB [label="T == 0 && D > 0\\n[D--]"];
+    DRIVE_DEB -> DRIVE [label="is_load_seen"];
+    DRIVE_DEB -> DRIVE_DEB [label="!is_load_seen && debounce > 0\\n[debounce--]"];
+    DRIVE_DEB -> COOLDOWN [label="!is_load_seen && debounce == 0\\n[Clear train_id, broadcast empty, Idle bridge]"];
 
-    PREP_DRIVE -> DRIVE [label="[is_transition_seen = 0]"];
-    PREP_DRIVE -> PREP_EMPTY [label="[Remote train_id takeover]"];
-
-    DRIVE -> DRIVE_DEB [label="L == 0\\n[D = LDT (10)]"];
-    DRIVE -> DRIVE [label="L == 1"];
-    DRIVE -> PREP_EMPTY [label="[Remote train_id takeover]"];
-
-    DRIVE_DEB -> DRIVE [label="L == 1"];
-    DRIVE_DEB -> PREP_EMPTY [label="L == 0 && D == 0\\nOR [Remote train_id takeover]"];
-    DRIVE_DEB -> DRIVE_DEB [label="L == 0 && D > 0\\n[D--]"];
-
-    PREP_EMPTY -> EMPTY [label="[train_id = 0, flags = 0]"];
+    COOLDOWN -> COOLDOWN [label="cooldown > 0\\n[cooldown--]"];
+    COOLDOWN -> EMPTY [label="cooldown == 0\\n[Switch to Probe mode]"];
 }
 """
 
