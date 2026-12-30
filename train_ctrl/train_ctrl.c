@@ -89,17 +89,11 @@
 #define TIM3_BIT_CNT 11
 #define TIM3_ARR ((1<<(TIM3_BIT_CNT))-1)
 
-#define PROBE_STATE_TRANSITION 0
 #define PROBE_STATE_LOAD 1
-#define TRANSITION_THRESHOLD 90
 #define LOAD_THRESHOLD 300
 
 #define ADC_SAMPLE_CNT 128
 #define LOW_PASS_BITS 8
-
-#define GRAPH_Y_TOP 34
-#define GRAPH_Y_BOTTOM 63
-#define GRAPH_HEIGHT (GRAPH_Y_BOTTOM - GRAPH_Y_TOP)
 
 #define ADC_BIT_CNT 12
 #define ADC_MAX ((1<<ADC_BIT_CNT)-1)
@@ -107,12 +101,7 @@
 #define VAR_POT_HALF_THRESHOLD 15U
 #define VARPOT_SPEED_CHANGE_DELTA 5U
 
-#define PWM_MODE_DRIVE_BRAKE 0
-#define PWM_MODE_DRIVE_COAST 1
 
-#ifndef DRV8876_PWM_MODE
-#define DRV8876_PWM_MODE PWM_MODE_DRIVE_COAST
-#endif
 
 /* Track Section State Machine States */
 typedef enum {
@@ -125,7 +114,7 @@ typedef enum {
 
 #define SECTION_STATE_TRANSITION_TIMEOUT 700  /* TIM3 cycles (~1.4 s at 500 Hz) */
 #define SECTION_STATE_DRIVE_DEBOUNCE_CNT 10   /* TIM3 cycles (~20 ms at 500 Hz) */
-#define SECTION_STATE_COOLDOWN_CNT       200  /* TIM3 cycles (~400 ms at 500 Hz) */
+#define SECTION_STATE_COOLDOWN_CNT       300  /* TIM3 cycles (~600 ms at 500 Hz) */
 
 /* DRV8876 Bridge Modes */
 typedef enum {
@@ -160,8 +149,7 @@ struct i2c_tx_section_struct
   uint16_t train_id;
 };
 
-/* Display configuration: uncomment to show I2C section status instead of ADC waveform */
-#define DISPLAY_SHOW_I2C_SECTIONS
+
 
 
 /* ========================================================================= */
@@ -339,14 +327,6 @@ volatile uint32_t dma_irq_cnt = 0;
 /* Raw ADC sample array for current sense (PA3) */
 /* Written: DMA1 Channel 1 (Hardware DMA) | Read: copy_samples_to_display(), process_transition_probe(), process_load_probe() */
 volatile uint16_t adc_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
-
-/* Copied sample array for display waveform rendering */
-/* Written: copy_samples_to_display() | Read: drawDisplay() */
-volatile uint16_t display_sample_array[ADC_SAMPLE_CNT] __attribute__ ((aligned (4)));
-
-/* Minimum sample value across current buffer */
-/* Written: copy_samples_to_display() | Read: drawDisplay() */
-volatile uint16_t sample_min = 0;
 
 /* Maximum sample value across current buffer */
 /* Written: copy_samples_to_display() | Read: drawDisplay() */
@@ -823,18 +803,13 @@ int32_t low_pass(volatile int32_t *a, int32_t x, int32_t p)
 
 void copy_samples_to_display(void)
 {
-  uint16_t min_val = 4095;
   uint16_t max_val = 0;
   for ( uint16_t i = 0; i < ADC_SAMPLE_CNT; i++ )
   {
     uint16_t val = adc_sample_array[i];
-    display_sample_array[i] = val;
-    if ( val < min_val )
-      min_val = val;
     if ( val > max_val )
       max_val = val;
   }
-  sample_min = min_val;
   sample_max = max_val;
 }
 
@@ -1785,9 +1760,7 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 84, 20, u8x8_u16toa(sample_max, 4));
 
   /* Line 3: Track Section State Machine state, debounce/timeout counter, and probe flags */
-  char flags_str[5] = {
-    ' ',
-    ' ',
+  char flags_str[3] = {
     is_load_last_cycle ? 'l' : ' ',
     is_load_seen ? 'L' : ' ',
     0
@@ -1804,14 +1777,15 @@ void drawDisplay(void)
 
   u8g2_DrawStr(&u8g2, 0, 30, "S:");
   u8g2_DrawStr(&u8g2, 12, 30, get_section_state_name(section_state));
-  u8g2_DrawStr(&u8g2, 60, 30, "D:");
-  u8g2_DrawStr(&u8g2, 72, 30, u8x8_u16toa(disp_cnt, 3));
-  u8g2_DrawStr(&u8g2, 96, 30, flags_str);
+  u8g2_DrawStr(&u8g2, 56, 30, "D:");
+  u8g2_DrawStr(&u8g2, 68, 30, u8x8_u16toa(disp_cnt, 3));
+  u8g2_DrawStr(&u8g2, 88, 30, "T:");
+  u8g2_DrawStr(&u8g2, 100, 30, u8x8_u16toa((uint16_t)(train_id % 100), 2));
+  u8g2_DrawStr(&u8g2, 116, 30, flags_str);
 
   /* Separator line between status text and waveform graph */
   u8g2_DrawHLine(&u8g2, 0, 32, 128);
 
-#ifdef DISPLAY_SHOW_I2C_SECTIONS
   /* Display first two entries of i2c_section_list (Section 0 and Section 1) plus lowest 3 digits of rx_cnt and section_state_entry_enter_cnt */
   /* Line 4 (y=46): Section 0 status, duty, train_id (least two digits), and ENTRY count (lowest 3 digits) */
   u8g2_DrawStr(&u8g2, 0, 46, "0:S:");
@@ -1830,28 +1804,6 @@ void drawDisplay(void)
   u8g2_DrawStr(&u8g2, 80, 58, "T:");
   u8g2_DrawStr(&u8g2, 92, 58, u8x8_u16toa((uint16_t)(i2c_section_list[1].train_id % 100), 2));
   u8g2_DrawStr(&u8g2, 110, 58, u8x8_u16toa((uint16_t)(i2c_rx_cnt % 1000), 3));
-#else
-  /* Waveform graph: auto-scaled to sample_min..sample_max over y = 34..63 */
-  uint16_t min_v = sample_min;
-  uint16_t max_v = sample_max;
-  uint32_t diff = max_v - min_v;
-
-  for ( uint16_t x = 0; x < ADC_SAMPLE_CNT && x < 128; x++ )
-  {
-    uint16_t val = display_sample_array[x];
-    uint8_t y;
-    if ( diff > 0 )
-    {
-      uint32_t normalized = (uint32_t)(val - min_v) * GRAPH_HEIGHT;
-      y = GRAPH_Y_BOTTOM - (normalized / diff);
-    }
-    else
-    {
-      y = GRAPH_Y_BOTTOM - (GRAPH_HEIGHT / 2);
-    }
-    u8g2_DrawPixel(&u8g2, x, y);
-  }
-#endif
 
   u8g2_SendBuffer(&u8g2);
 }

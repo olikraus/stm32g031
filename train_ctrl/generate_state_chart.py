@@ -12,7 +12,7 @@ digraph section_state_machine {
     WAIT_TR [label="SECTION_STATE_WAIT_TRANSITION_OR_LOAD\\nMode: Idle (Hi-Z)\\n- Observe neighbor in wait_list\\n- Timeout: 700 (~1.4s)", fillcolor=lightcyan];
     DRIVE [label="SECTION_STATE_DRIVE\\nMode: Drive\\n- Send train_id & duty", fillcolor=lightgreen];
     DRIVE_DEB [label="SECTION_STATE_DRIVE_DEBOUNCE\\nMode: Drive\\n- Debounce: 10 cycles (~20ms)", fillcolor=lightgreen];
-    COOLDOWN [label="SECTION_STATE_COOLDOWN\\nMode: Idle (Hi-Z)\\n- Cooldown: 200 cycles (~400ms)\\n- train_id = 0, broadcast empty", fillcolor=orange];
+    COOLDOWN [label="SECTION_STATE_COOLDOWN\\nMode: Idle (Hi-Z)\\n- Cooldown: 300 cycles (~600ms)\\n- train_id = 0, broadcast empty", fillcolor=orange];
 
     EMPTY -> EMPTY [label="!is_load_seen"];
     EMPTY -> WAIT_TR [label="is_load_seen && neighbors_found\\n[Snapshot I2C list, Idle bridge]"];

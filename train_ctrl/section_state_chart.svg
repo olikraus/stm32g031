@@ -125,7 +125,7 @@
 <path fill="orange" stroke="black" d="M577.75,-65C577.75,-65 408,-65 408,-65 402,-65 396,-59 396,-53 396,-53 396,-12 396,-12 396,-6 402,0 408,0 408,0 577.75,0 577.75,0 583.75,0 589.75,-6 589.75,-12 589.75,-12 589.75,-53 589.75,-53 589.75,-59 583.75,-65 577.75,-65"/>
 <text xml:space="preserve" text-anchor="middle" x="492.88" y="-49.6" font-family="Arial" font-size="12.00">SECTION_STATE_COOLDOWN</text>
 <text xml:space="preserve" text-anchor="middle" x="492.88" y="-35.35" font-family="Arial" font-size="12.00">Mode: Idle (Hi&#45;Z)</text>
-<text xml:space="preserve" text-anchor="middle" x="492.88" y="-21.1" font-family="Arial" font-size="12.00">&#45; Cooldown: 200 cycles (~400ms)</text>
+<text xml:space="preserve" text-anchor="middle" x="492.88" y="-21.1" font-family="Arial" font-size="12.00">&#45; Cooldown: 300 cycles (~600ms)</text>
 <text xml:space="preserve" text-anchor="middle" x="492.88" y="-6.85" font-family="Arial" font-size="12.00">&#45; train_id = 0, broadcast empty</text>
 </g>
 <!-- DRIVE_DEB&#45;&gt;COOLDOWN -->
