@@ -103,7 +103,7 @@ void i2c_receiver_init(void)
   I2C1->TIMINGR = 0xF0421313;
   I2C1->CR1 |= I2C_CR1_GCEN;
   I2C1->CR1 &= ~I2C_CR1_NOSTRETCH;
-  I2C1->CR1 |= I2C_CR1_RXIE | I2C_CR1_ADDRIE | I2C_CR1_STOPIE | I2C_CR1_ERRIE;
+  I2C1->CR1 |= I2C_CR1_RXIE | I2C_CR1_TXIE | I2C_CR1_ADDRIE | I2C_CR1_NACKIE | I2C_CR1_STOPIE | I2C_CR1_ERRIE;
   I2C1->CR1 |= I2C_CR1_PE;
 
   NVIC_SetPriority(I2C1_IRQn, 1);
@@ -118,6 +118,46 @@ void i2c_store_section_status(uint8_t sec_id, uint8_t status, uint16_t duty, uin
     i2c_section_list[sec_id].duty = duty;
     i2c_section_list[sec_id].train_id = tid;
   }
+}
+
+struct i2c_cmd_struct
+{
+  uint8_t direction;
+  uint16_t duty;
+  uint16_t train_id;
+};
+
+volatile struct i2c_cmd_struct i2c_cmd_send;
+volatile uint8_t is_i2c_cmd_send_active = 0;
+volatile struct i2c_cmd_struct i2c_cmd_queue;
+volatile uint8_t is_i2c_cmd_queue_filled = 0;
+static volatile uint8_t i2c_cmd_tx_byte_cnt = 0;
+volatile uint8_t i2c_cmd_retry_cnt = 0;
+
+void i2c_send_speed_cmd(char direction, uint16_t duty, uint16_t train_id)
+{
+  __disable_irq();
+
+  i2c_cmd_queue.direction = (uint8_t)direction;
+  i2c_cmd_queue.duty = duty;
+  i2c_cmd_queue.train_id = train_id;
+  is_i2c_cmd_queue_filled = 1;
+
+  if ( !is_i2c_cmd_send_active )
+  {
+    i2c_cmd_send = i2c_cmd_queue;
+    is_i2c_cmd_send_active = 1;
+    is_i2c_cmd_queue_filled = 0;
+    i2c_cmd_retry_cnt = 0;
+
+    if ( !(I2C1->ISR & I2C_ISR_BUSY) )
+    {
+      i2c_cmd_tx_byte_cnt = 0;
+      I2C1->CR2 = (6UL << I2C_CR2_NBYTES_Pos) | I2C_CR2_AUTOEND | I2C_CR2_START;
+    }
+  }
+
+  __enable_irq();
 }
 
 void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
@@ -152,9 +192,46 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
     i2c_rx_byte_cnt++;
   }
 
+  if ( isr & I2C_ISR_TXIS )
+  {
+    if ( is_i2c_cmd_send_active )
+    {
+      switch ( i2c_cmd_tx_byte_cnt )
+      {
+        case 0: I2C1->TXDR = 0x81; break;
+        case 1: I2C1->TXDR = i2c_cmd_send.direction; break;
+        case 2: I2C1->TXDR = (uint8_t)(i2c_cmd_send.duty >> 8); break;
+        case 3: I2C1->TXDR = (uint8_t)(i2c_cmd_send.duty & 0xFF); break;
+        case 4: I2C1->TXDR = (uint8_t)(i2c_cmd_send.train_id >> 8); break;
+        case 5: I2C1->TXDR = (uint8_t)(i2c_cmd_send.train_id & 0xFF); break;
+        default: I2C1->TXDR = 0; break;
+      }
+      i2c_cmd_tx_byte_cnt++;
+    }
+  }
+
+  if ( isr & I2C_ISR_NACKF )
+  {
+    I2C1->ICR = I2C_ICR_NACKCF;
+    i2c_cmd_retry_cnt++;
+    if ( i2c_cmd_retry_cnt >= 3 )
+    {
+      is_i2c_cmd_send_active = 0;
+      I2C1->CR2 = 0;
+    }
+  }
+
+  if ( isr & I2C_ISR_ARLO )
+  {
+    I2C1->ICR = I2C_ICR_ARLOCF;
+    I2C1->CR2 = 0;
+    /* Will retry once current transaction finishes */
+  }
+
   if ( isr & I2C_ISR_STOPF )
   {
     I2C1->ICR = I2C_ICR_STOPCF;
+
     if ( i2c_rx_valid && i2c_rx_byte_cnt == 7 )
     {
       uint8_t sender_id = i2c_rx_buf[1];
@@ -166,23 +243,76 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
     }
     i2c_rx_byte_cnt = 0;
     i2c_rx_valid = 0;
+
+    if ( is_i2c_cmd_send_active )
+    {
+      if ( i2c_cmd_tx_byte_cnt == 6 )
+      {
+        is_i2c_cmd_send_active = 0;
+        i2c_cmd_tx_byte_cnt = 0;
+        i2c_cmd_retry_cnt = 0;
+        I2C1->CR2 = 0;
+
+        if ( is_i2c_cmd_queue_filled )
+        {
+          i2c_cmd_send = i2c_cmd_queue;
+          is_i2c_cmd_send_active = 1;
+          is_i2c_cmd_queue_filled = 0;
+          i2c_cmd_tx_byte_cnt = 0;
+          I2C1->CR2 = (6UL << I2C_CR2_NBYTES_Pos) | I2C_CR2_AUTOEND | I2C_CR2_START;
+        }
+      }
+      else
+      {
+        if ( i2c_cmd_retry_cnt < 3 )
+        {
+          i2c_cmd_tx_byte_cnt = 0;
+          I2C1->CR2 = (6UL << I2C_CR2_NBYTES_Pos) | I2C_CR2_AUTOEND | I2C_CR2_START;
+        }
+        else
+        {
+          is_i2c_cmd_send_active = 0;
+          i2c_cmd_tx_byte_cnt = 0;
+          I2C1->CR2 = 0;
+        }
+      }
+    }
+    else if ( is_i2c_cmd_queue_filled )
+    {
+      i2c_cmd_send = i2c_cmd_queue;
+      is_i2c_cmd_send_active = 1;
+      is_i2c_cmd_queue_filled = 0;
+      i2c_cmd_retry_cnt = 0;
+      i2c_cmd_tx_byte_cnt = 0;
+      I2C1->CR2 = (6UL << I2C_CR2_NBYTES_Pos) | I2C_CR2_AUTOEND | I2C_CR2_START;
+    }
   }
 
   if ( isr & (I2C_ISR_BERR | I2C_ISR_OVR) )
   {
     I2C1->ICR = I2C_ICR_BERRCF | I2C_ICR_OVRCF;
     i2c_rx_valid = 0;
-    i2c_rx_cnt = 0;
+    is_i2c_cmd_send_active = 0;
+    I2C1->CR2 = 0;
   }
 }
 
 uint8_t global_contrast = 140;
 static uint8_t contrast_backup = 140;
 
-uint8_t contrast_ok_btn(mui_t *ui, uint8_t msg)
+uint8_t global_max_duty_idx = 1; /* Default: index 1 -> 500 */
+static uint8_t max_duty_idx_backup = 1;
+const uint16_t max_duty_options[5] = { 200, 500, 1000, 1500, 2000 };
+const char * const max_duty_strings[5] = { " 200 ", " 500 ", " 1000 ", " 1500 ", " 2000 " };
+uint16_t global_max_duty = 500;
+
+uint8_t setup_ok_btn(mui_t *ui, uint8_t msg)
 {
   if (msg == MUIF_MSG_CURSOR_SELECT)
   {
+    contrast_backup = global_contrast;
+    max_duty_idx_backup = global_max_duty_idx;
+    global_max_duty = max_duty_options[global_max_duty_idx];
     u8g2_SetContrast(&u8g2, global_contrast);
     mui_GotoForm(ui, 1, 0);
     return 1;
@@ -190,16 +320,66 @@ uint8_t contrast_ok_btn(mui_t *ui, uint8_t msg)
   return mui_u8g2_btn_goto_wm_fi(ui, msg);
 }
 
-uint8_t contrast_cancel_btn(mui_t *ui, uint8_t msg)
+uint8_t setup_cancel_btn(mui_t *ui, uint8_t msg)
 {
   if (msg == MUIF_MSG_CURSOR_SELECT)
   {
     global_contrast = contrast_backup;
+    global_max_duty_idx = max_duty_idx_backup;
+    global_max_duty = max_duty_options[global_max_duty_idx];
     u8g2_SetContrast(&u8g2, global_contrast);
     mui_GotoForm(ui, 1, 0);
     return 1;
   }
   return mui_u8g2_btn_goto_wm_fi(ui, msg);
+}
+
+uint8_t muif_max_duty_select(mui_t *ui, uint8_t msg)
+{
+  mui_u8g2_u8_min_max_t *vmm = (mui_u8g2_u8_min_max_t *)muif_get_data(ui->uif);
+  uint8_t *value = mui_u8g2_u8mm_get_valptr(vmm);
+  uint8_t min = mui_u8g2_u8mm_get_min(vmm);
+  uint8_t max = mui_u8g2_u8mm_get_max(vmm);
+
+  switch (msg)
+  {
+    case MUIF_MSG_DRAW:
+    {
+      if (*value > max) *value = max;
+      if (*value < min) *value = min;
+      const char *text = max_duty_strings[*value];
+      u8g2_t *u8g2 = mui_get_U8g2(ui);
+      mui_u8g2_draw_button_pi(ui, u8g2_GetStrWidth(u8g2, text) + 1, 1, text);
+      return 0;
+    }
+    case MUIF_MSG_EVENT_NEXT:
+      if (ui->is_mud)
+      {
+        if (*value < max)
+        {
+          (*value)++;
+          global_max_duty = max_duty_options[*value];
+        }
+        return 1;
+      }
+      return mui_u8g2_u8_min_max_wm_mud_pi(ui, msg);
+
+    case MUIF_MSG_EVENT_PREV:
+      if (ui->is_mud)
+      {
+        if (*value > min)
+        {
+          (*value)--;
+          global_max_duty = max_duty_options[*value];
+        }
+        return 1;
+      }
+      return mui_u8g2_u8_min_max_wm_mud_pi(ui, msg);
+
+    default:
+      return mui_u8g2_u8_min_max_wm_mud_pi(ui, msg);
+  }
+  return 0;
 }
 
 uint8_t muif_contrast_min_max(mui_t *ui, uint8_t msg)
@@ -347,6 +527,174 @@ uint8_t show_section_status_list(mui_t *ui, uint8_t msg)
   return 0;
 }
 
+int8_t global_speed_control = 0;
+
+void train_master_send_speed_broadcast(int8_t speed_val)
+{
+  char dir;
+  uint16_t duty;
+  if ( speed_val > 0 )
+  {
+    dir = 'F';
+    duty = (uint16_t)(((uint32_t)speed_val * global_max_duty) / 100);
+  }
+  else if ( speed_val < 0 )
+  {
+    dir = 'R';
+    duty = (uint16_t)(((uint32_t)(-speed_val) * global_max_duty) / 100);
+  }
+  else
+  {
+    dir = 'F';
+    duty = 0;
+  }
+  i2c_send_speed_cmd(dir, duty, 0);
+}
+
+uint8_t show_speed_control_train_list(mui_t *ui, uint8_t msg)
+{
+  if (msg == MUIF_MSG_DRAW)
+  {
+    u8g2_uint_t x = mui_get_x(ui);
+    u8g2_uint_t y = mui_get_y(ui);
+
+    u8g2_SetFont(&u8g2, u8g2_font_6x12_tr);
+    u8g2_DrawStr(&u8g2, x, y, "Active Trains:");
+    u8g2_DrawStr(&u8g2, x, y + 14, "Sec TrID Dir  Duty");
+
+    uint8_t count = 0;
+    for (uint8_t i = 0; i < I2C_SECTION_CNT; i++)
+    {
+      if (i2c_section_list[i].train_id != 0)
+      {
+        char sec_buf[8];
+        sec_buf[0] = 'S';
+        sec_buf[1] = i < 10 ? ('0' + i) : ('0' + (i / 10));
+        sec_buf[2] = i < 10 ? '\0' : ('0' + (i % 10));
+        sec_buf[3] = '\0';
+
+        char tid_buf[8];
+        format_int32(i2c_section_list[i].train_id, tid_buf);
+
+        const char *dir_str = " - ";
+        if (i2c_section_list[i].status == I2C_STATUS_FORWARD) dir_str = " F ";
+        else if (i2c_section_list[i].status == I2C_STATUS_REVERSE) dir_str = " R ";
+        else if (i2c_section_list[i].status == I2C_STATUS_NOT_MOVING) dir_str = "Stp";
+
+        char duty_buf[16];
+        format_int32(i2c_section_list[i].duty, duty_buf);
+
+        u8g2_DrawStr(&u8g2, x, y + 26 + (count * 12), sec_buf);
+        u8g2_DrawStr(&u8g2, x + 24, y + 26 + (count * 12), tid_buf);
+        u8g2_DrawStr(&u8g2, x + 54, y + 26 + (count * 12), dir_str);
+        u8g2_DrawStr(&u8g2, x + 78, y + 26 + (count * 12), duty_buf);
+
+        count++;
+        if (count >= 7) break;
+      }
+    }
+
+    if (count == 0)
+    {
+      u8g2_DrawStr(&u8g2, x, y + 30, "(None detected)");
+    }
+
+    /* Vertical dividing line between left train list and right speed control */
+    u8g2_DrawVLine(&u8g2, x + 120, y - 5, 120);
+  }
+  return 0;
+}
+
+uint8_t muif_speed_control_widget(mui_t *ui, uint8_t msg)
+{
+  mui_u8g2_s8_min_max_t *vmm = (mui_u8g2_s8_min_max_t *)muif_get_data(ui->uif);
+  int8_t *value = mui_u8g2_s8mm_get_valptr(vmm);
+  int8_t min = mui_u8g2_s8mm_get_min(vmm);
+  int8_t max = mui_u8g2_s8mm_get_max(vmm);
+
+  switch (msg)
+  {
+    case MUIF_MSG_DRAW:
+    {
+      /* 1. Draw standard MUI button (frame without inv when unfocused, inv when focused, inv + xframe when editing) */
+      mui_u8g2_s8_min_max_wm_mud_pi(ui, msg);
+
+      /* 2. Draw details below the button */
+      const char *dir_str = "STOP";
+      uint16_t duty = 0;
+      if (*value > 0)
+      {
+        dir_str = "FWD ";
+        duty = (uint16_t)(((uint32_t)*value * global_max_duty) / 100);
+      }
+      else if (*value < 0)
+      {
+        dir_str = "REV ";
+        duty = (uint16_t)(((uint32_t)(-*value) * global_max_duty) / 100);
+      }
+
+      char duty_buf[16];
+      format_int32(duty, duty_buf);
+
+      char max_buf[16];
+      format_int32(global_max_duty, max_buf);
+
+      u8g2_SetFont(&u8g2, u8g2_font_6x12_tr);
+      u8g2_DrawStr(&u8g2, 136, 60, "Dir:  ");
+      u8g2_DrawStr(&u8g2, 172, 60, dir_str);
+
+      u8g2_DrawStr(&u8g2, 136, 74, "Duty: ");
+      u8g2_DrawStr(&u8g2, 172, 74, duty_buf);
+
+      u8g2_DrawStr(&u8g2, 136, 88, "Max:  ");
+      u8g2_DrawStr(&u8g2, 172, 88, max_buf);
+
+      /* Bar gauge: centered at 136 + 46 = 182 */
+      u8g2_DrawFrame(&u8g2, 136, 100, 93, 10);
+      u8g2_DrawVLine(&u8g2, 182, 100, 10); /* center mark */
+      if (*value > 0)
+      {
+        int w = ((int)*value * 46) / 100;
+        u8g2_DrawBox(&u8g2, 182, 102, w, 6);
+      }
+      else if (*value < 0)
+      {
+        int w = ((- (int)*value) * 46) / 100;
+        u8g2_DrawBox(&u8g2, 182 - w, 102, w, 6);
+      }
+      return 0;
+    }
+
+    case MUIF_MSG_EVENT_NEXT:
+      if (ui->is_mud)
+      {
+        if (*value < max)
+        {
+          (*value)++;
+          train_master_send_speed_broadcast(*value);
+        }
+        return 1;
+      }
+      return mui_u8g2_s8_min_max_wm_mud_pi(ui, msg);
+
+    case MUIF_MSG_EVENT_PREV:
+      if (ui->is_mud)
+      {
+        if (*value > min)
+        {
+          (*value)--;
+          train_master_send_speed_broadcast(*value);
+        }
+        return 1;
+      }
+      return mui_u8g2_s8_min_max_wm_mud_pi(ui, msg);
+
+    default:
+      return mui_u8g2_s8_min_max_wm_mud_pi(ui, msg);
+  }
+  return 0;
+}
+
 muif_t muif_list[] = {
   MUIF_U8G2_FONT_STYLE(0, u8g2_font_helvR08_tr),
   MUIF_U8G2_FONT_STYLE(1, u8g2_font_helvB08_tr),
@@ -356,9 +704,12 @@ muif_t muif_list[] = {
   MUIF_RO("GS", show_encoder_stats),
   MUIF_RO("SL", show_section_status_list),
   MUIF_BUTTON("GO", mui_u8g2_btn_goto_wm_fi),
+  MUIF_U8G2_U8_MIN_MAX("DL", &global_max_duty_idx, 0, 4, muif_max_duty_select),
   MUIF_U8G2_U8_MIN_MAX("CN", &global_contrast, 128, 154, muif_contrast_min_max),
-  MUIF_BUTTON("CO", contrast_ok_btn),
-  MUIF_BUTTON("CC", contrast_cancel_btn)
+  MUIF_BUTTON("CO", setup_ok_btn),
+  MUIF_BUTTON("CC", setup_cancel_btn),
+  MUIF_RO("TL", show_speed_control_train_list),
+  MUIF_U8G2_S8_MIN_MAX("SC", &global_speed_control, -100, 100, muif_speed_control_widget)
 };
 
 fds_t fds_data[] = 
@@ -367,11 +718,12 @@ MUI_FORM(1)
 MUI_STYLE(1)
 MUI_LABEL(10, 15, "TRAIN MASTER CONTROL")
 MUI_STYLE(0)
-MUI_GOTO(10, 35, 2, "Info 1: General & FPS")
-MUI_GOTO(10, 55, 3, "Info 2: Encoder Stats")
-MUI_GOTO(10, 75, 5, "Section Status (0-7)")
-MUI_GOTO(10, 95, 6, "Section Status (8-15)")
-MUI_GOTO(10, 115, 4, "Contrast Setup")
+MUI_GOTO(10, 35, 7, "Speed Control")
+MUI_GOTO(10, 55, 2, "Info 1: General & FPS")
+MUI_GOTO(10, 75, 3, "Info 2: Encoder Stats")
+MUI_GOTO(10, 95, 5, "Section Status (0-7)")
+MUI_GOTO(10, 115, 6, "Section Status (8-15)")
+MUI_GOTO(10, 135, 4, "Setup")
 
 MUI_FORM(2)
 MUI_STYLE(1)
@@ -389,12 +741,14 @@ MUI_XYAT("GO", 170, 150, 1, " Back ")
 
 MUI_FORM(4)
 MUI_STYLE(1)
-MUI_LABEL(10, 15, "Contrast Setup")
+MUI_LABEL(10, 15, "Setup")
 MUI_STYLE(0)
-MUI_LABEL(10, 40, "Contrast (128-154):")
-MUI_XY("CN", 130, 40)
-MUI_XYAT("CO", 30, 100, 1, " Ok ")
-MUI_XYAT("CC", 110, 100, 1, " Cancel ")
+MUI_LABEL(10, 42, "Max Duty Limit:")
+MUI_XY("DL", 130, 42)
+MUI_LABEL(10, 72, "Contrast (128-154):")
+MUI_XY("CN", 130, 72)
+MUI_XYAT("CO", 30, 120, 1, " Ok ")
+MUI_XYAT("CC", 110, 120, 1, " Cancel ")
 
 MUI_FORM(5)
 MUI_STYLE(1)
@@ -408,6 +762,15 @@ MUI_STYLE(1)
 MUI_LABEL(10, 15, "Sections (8-15)")
 MUI_STYLE(0)
 MUI_XYA("SL", 10, 25, 8)
+MUI_XYAT("GO", 170, 150, 1, " Back ")
+
+MUI_FORM(7)
+MUI_STYLE(1)
+MUI_LABEL(10, 15, "Speed Control")
+MUI_STYLE(0)
+MUI_XY("TL", 10, 35)
+MUI_LABEL(136, 40, "Speed:")
+MUI_XY("SC", 185, 40)
 MUI_XYAT("GO", 170, 150, 1, " Back ")
 
 ;
@@ -485,6 +848,7 @@ int main(void)
       if (prev_form != 4)
       {
         contrast_backup = global_contrast;
+        max_duty_idx_backup = global_max_duty_idx;
       }
       u8g2_SetContrast(&u8g2, global_contrast);
     }

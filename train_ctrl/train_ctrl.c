@@ -1074,12 +1074,14 @@ void process_section_state_machine(void)
         int16_t sec_id = get_unloaded_section_id();
         if ( sec_id >= 0 )
         {
-          /* Takeover from unloaded neighbor */
+          /* Takeover from unloaded neighbor using latest duty and direction from i2c_section_list */
           current_train_id = i2c_prev_section_list[sec_id].train_id;
           intended_train_id = current_train_id;
-          current_duty = i2c_prev_section_list[sec_id].duty;
+          current_duty = (i2c_section_list[sec_id].duty != 0) ? i2c_section_list[sec_id].duty : i2c_prev_section_list[sec_id].duty;
           intended_duty = current_duty;
-          current_direction = (i2c_prev_section_list[sec_id].status == I2C_STATUS_REVERSE) ? 'R' : 'F';
+          uint8_t st = (i2c_section_list[sec_id].status != I2C_STATUS_EMPTY && i2c_section_list[sec_id].status != I2C_STATUS_UNKNOWN) 
+                       ? i2c_section_list[sec_id].status : i2c_prev_section_list[sec_id].status;
+          current_direction = (st == I2C_STATUS_REVERSE) ? 'R' : 'F';
           intended_direction = current_direction;
           var_pot_state_machine_trigger = 0;
           varpot_state = VARPOT_STATE_IDLE;
@@ -1088,6 +1090,14 @@ void process_section_state_machine(void)
         }
         else
         {
+          /* Keep updating snapshot while neighbor train is still active */
+          for ( uint8_t i = 0; i < I2C_SECTION_CNT; i++ )
+          {
+            if ( i2c_section_list[i].train_id != 0 )
+            {
+              i2c_prev_section_list[i] = i2c_section_list[i];
+            }
+          }
           section_state_wait_t_or_l_timeout--;
         }
       }
@@ -1218,14 +1228,16 @@ void __attribute__ ((interrupt, used)) DMA1_Channel1_IRQHandler(void)
   else
   {
     uint16_t lp = (uint16_t)low_pass(&varpot_lp_state, (int32_t)adc_slow_values[0], 5);
-    varpot = var_pot_threshold_filter(lp, &var_pot_state_machine_trigger);
+    uint8_t pot_moved = 0;
+    varpot = var_pot_threshold_filter(lp, &pot_moved);
     refint = adc_slow_values[1];
 
     update_varpot_parameters();
-    if ( var_pot_state_machine_trigger == 1 )
+    if ( pot_moved )
     {
       intended_direction = varpot_direction;
       intended_duty = varpot_duty;
+      var_pot_state_machine_trigger = 1;
     }
 
     process_varpot_state_machine();
@@ -1539,10 +1551,10 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
   {
     uint8_t b = (uint8_t)I2C1->RXDR;
 
-    /* First payload byte must be event code 0x80; otherwise reject the message */
+    /* First payload byte must be event code 0x80 or 0x81; otherwise reject the message */
     if ( i2c_rx_byte_cnt == 0 )
     {
-      if ( b != 0x80 )
+      if ( b != 0x80 && b != 0x81 )
       {
         i2c_rx_valid = 0;
       }
@@ -1620,13 +1632,28 @@ void __attribute__ ((interrupt, used)) I2C1_IRQHandler(void)
     I2C1->ICR = I2C_ICR_STOPCF;
 
     /* Valid message has 0x80 event code and exactly 7 data bytes */
-    if ( i2c_rx_valid && i2c_rx_byte_cnt == 7 )
+    if ( i2c_rx_valid && i2c_rx_buf[0] == 0x80 && i2c_rx_byte_cnt == 7 )
     {
       uint8_t sender_id = i2c_rx_buf[1];
       uint8_t status = i2c_rx_buf[2];
       uint16_t duty = ((uint16_t)i2c_rx_buf[3] << 8) | (uint16_t)i2c_rx_buf[4];
       uint16_t tid = ((uint16_t)i2c_rx_buf[5] << 8) | (uint16_t)i2c_rx_buf[6];
       i2c_store_section_status(sender_id, status, duty, tid);
+      i2c_rx_cnt++;
+    }
+    /* Valid message has 0x81 event code and exactly 6 data bytes (direction, duty, train_id) */
+    else if ( i2c_rx_valid && i2c_rx_buf[0] == 0x81 && i2c_rx_byte_cnt == 6 )
+    {
+      uint8_t in_dir = i2c_rx_buf[1];
+      uint16_t in_duty = ((uint16_t)i2c_rx_buf[2] << 8) | (uint16_t)i2c_rx_buf[3];
+      uint16_t in_tid = ((uint16_t)i2c_rx_buf[4] << 8) | (uint16_t)i2c_rx_buf[5];
+
+      if ( in_tid == 0 || (current_train_id != 0 && in_tid == current_train_id) )
+      {
+        intended_direction = (char)in_dir;
+        intended_duty = in_duty;
+        var_pot_state_machine_trigger = 1;
+      }
       i2c_rx_cnt++;
     }
 
